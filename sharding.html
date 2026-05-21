@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sharding — MongoDB Study</title>
+  <meta name="description" content="The shard key as the only decision that matters, ranged vs hashed, chunks, the balancer, zones, mongos, and failure modes.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Sharding</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Operations</span>
+      <h1>Sharding, <em>or, the one decision you have to get right</em></h1>
+      <p class="standfirst">Horizontal scaling by splitting a collection across shards. The shard key chooses how the split happens, and almost everything that's painful about a sharded cluster traces back to that one decision.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede"><strong>Sharding</strong> is MongoDB's answer to "what if one machine isn't enough." A sharded cluster spreads a collection's documents across multiple replica sets (each a <em>shard</em>); a routing layer (<code>mongos</code>) directs each operation to the relevant shard or shards based on the <em>shard key</em>. The architecture is well-understood and predictable. The shard-key choice is where every interesting failure starts.</p>
+  </section>
+
+  <section>
+    <h2>The cluster topology</h2>
+
+    <div class="data-table">
+      <p class="caption">Components</p>
+      <table class="data">
+        <thead><tr><th>Component</th><th>Role</th></tr></thead>
+        <tbody>
+          <tr><td>Shard</td><td>A replica set holding a subset of the data. Typically three members.</td></tr>
+          <tr><td>Config servers</td><td>A separate replica set holding the cluster metadata: shard map, chunk ranges, indexes. Always three members.</td></tr>
+          <tr><td><code>mongos</code></td><td>Stateless query router. Clients connect to <code>mongos</code>, never directly to a shard.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>A small production cluster is two shards (six <code>mongod</code> processes) plus three config servers plus two or more <code>mongos</code> for redundancy — eleven processes minimum. Sharding is real operational weight; don't shard a workload that fits on one beefy replica set.</p>
+  </section>
+
+  <section>
+    <h2>The shard key</h2>
+
+    <p>One or more fields, picked at <em>shardCollection</em> time. Every document carries a value of the shard key; the routing layer uses that value to decide which shard the document lives on. Three properties you want:</p>
+
+    <ol>
+      <li><strong>High cardinality.</strong> Many distinct values, so the data can split finely. A boolean shard key creates two chunks and never more.</li>
+      <li><strong>Even distribution.</strong> No one value (or narrow range of values) accounts for an outsized share of writes. A monotonic shard key like <code>created_at</code> sends every new write to the same chunk — a "hot shard."</li>
+      <li><strong>Targeted queries.</strong> The shard key is part of the filter on most queries, so <code>mongos</code> can route to one shard instead of scattering. A query that doesn't include the shard key is a <em>scatter-gather</em> — sent to every shard.</li>
+    </ol>
+
+    <p>The tension: cardinality and evenness push toward hashing or random keys; targeted queries push toward keys the application actually filters on. The best shard keys are <em>composite</em> — a high-cardinality field that the application also queries by, optionally with a hashed component.</p>
+  </section>
+
+  <section>
+    <h2>Ranged vs hashed sharding</h2>
+
+    <div class="example">
+      <p class="caption">The two shard-collection forms</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// ranged — chunks are contiguous ranges of the key
+sh.shardCollection("shop.orders", { customer_id: 1 });
+
+// hashed — chunks are contiguous ranges of the HASH of the key
+sh.shardCollection("shop.events", { user_id: "hashed" });
+
+// composite — ranged on the leading field, often what you want
+sh.shardCollection("shop.events", { tenant_id: 1, _id: 1 });</code></pre>
+    </div>
+
+    <div class="data-table">
+      <p class="caption">Ranged vs hashed</p>
+      <table class="data">
+        <thead><tr><th></th><th>Ranged</th><th>Hashed</th></tr></thead>
+        <tbody>
+          <tr><td>Range queries</td><td>Targeted (one or few shards).</td><td>Always scatter-gather.</td></tr>
+          <tr><td>Monotonic key</td><td>Hot shard.</td><td>Even distribution.</td></tr>
+          <tr><td>Zones</td><td>Supported.</td><td>Supported on the hashed range, but less intuitive.</td></tr>
+          <tr><td>Use when</td><td>Queries are on the key or close to it, and the key is not monotonic.</td><td>Workload is point queries by key, and the natural key would be hot.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Chunks and the balancer</h2>
+
+    <p>A shard's data is divided into <em>chunks</em> — contiguous ranges of the shard key. The default chunk size is 128 MB (it was 64 MB pre-6.0). When a chunk exceeds size, it splits; when one shard has materially more chunks than another, the <em>balancer</em> migrates chunks from the busy shard to the quiet one.</p>
+
+    <div class="example">
+      <p class="caption">Watching distribution</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">sh.status();                                        // overall view
+db.orders.getShardDistribution();                   // per-shard data + doc counts</code></pre>
+    </div>
+
+    <p>The balancer runs on the primary of the config server set. By default it runs continuously; in production you usually want a <em>balancing window</em> — restrict it to off-peak hours, because chunk migration is real work that competes with application traffic.</p>
+
+    <div class="example">
+      <p class="caption">Restricting balancing to a window</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">use config;
+db.settings.updateOne(
+  { _id: "balancer" },
+  { $set: { activeWindow: { start: "02:00", stop: "06:00" } } },
+  { upsert: true }
+);</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Jumbo chunks</h2>
+
+    <p>A chunk that holds more documents than the balancer is comfortable moving — typically because too many documents share a single shard-key value (the chunk can't be split further, because every document in it has the same key). The balancer marks them <em>jumbo</em> and stops trying to move them.</p>
+
+    <div class="callout pitfall">
+      <span class="callout-label">Low-cardinality shard keys produce jumbo chunks</span>
+      <p>"Shard by <code>tenant_id</code>" sounds appealing — until your biggest tenant accumulates a quarter of the data in a single chunk that can't split. The standard fix is a composite shard key: <code>{ tenant_id: 1, _id: 1 }</code> — same routing behaviour for tenant-scoped queries, but the <code>_id</code> tail lets the chunk split.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Zones (formerly tag-aware sharding)</h2>
+
+    <p>Pin specific shard-key ranges to specific shards (or sets of shards). Common uses: geo-locality (European data stays on European shards), tiered storage (recent on SSD, old on HDD), customer isolation (the biggest tenant gets its own shard).</p>
+
+    <div class="example">
+      <p class="caption">Geo zones</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">sh.addShardTag("shard-eu-1", "eu");
+sh.addShardTag("shard-us-1", "us");
+
+sh.addTagRange("shop.users",
+  { region: "eu", _id: MinKey }, { region: "eu", _id: MaxKey }, "eu");
+sh.addTagRange("shop.users",
+  { region: "us", _id: MinKey }, { region: "us", _id: MaxKey }, "us");</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Targeted vs scatter-gather queries</h2>
+
+    <p>The single most important runtime property of a sharded query: how many shards it hits.</p>
+
+    <ul>
+      <li><strong>Targeted</strong> — query includes the shard key. <code>mongos</code> routes to one (or a few contiguous) shards. Latency is comparable to an unsharded query.</li>
+      <li><strong>Scatter-gather</strong> — query doesn't include the shard key. <code>mongos</code> sends to every shard and merges the results. Latency is dominated by the slowest shard.</li>
+    </ul>
+
+    <p>A workload of mostly targeted queries scales nearly linearly with shards. A workload of mostly scatter-gather queries does not — adding shards adds overhead, not throughput. This is the most common reason "sharding didn't help": the shard key wasn't part of the queries that mattered.</p>
+
+    <div class="example">
+      <p class="caption">explain on a sharded query</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({ customer_id: 42 }).explain();
+// shards: { "shard-1": { ... } }                  ← targeted
+
+db.orders.find({ status: "open" }).explain();
+// shards: { "shard-1": {...}, "shard-2": {...}, "shard-3": {...} }   ← scatter</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Resharding (4.4+)</h2>
+
+    <p>Before 4.4, changing a shard key meant dumping and reloading the collection. Now <code>reshardCollection</code> can change the shard key online — under sustained write load, with the collection remaining available. The new shard distribution is built in the background; once caught up, a brief blocking phase swaps over.</p>
+
+    <div class="example">
+      <p class="caption">Online reshard</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.adminCommand({
+  reshardCollection: "shop.orders",
+  key: { tenant_id: 1, _id: 1 }                     // the new shard key
+});</code></pre>
+    </div>
+
+    <p>Resharding is expensive — it temporarily doubles storage and stresses every shard — but it exists, which means picking a shard key is no longer irreversible. It's just expensive to reverse.</p>
+  </section>
+
+  <section>
+    <h2>The shard-key failure modes, named</h2>
+
+    <p>Four patterns you should be able to recognise on sight:</p>
+
+    <div class="callout pitfall">
+      <span class="callout-label">The monotonic shard key</span>
+      <p>Shard key is <code>created_at</code> or an <code>ObjectId</code> with ranged sharding. Every new document lands on the same shard. Add shards; the bottleneck doesn't move. The fix is a hashed shard key, or a composite that mixes in something unpredictable.</p>
+    </div>
+
+    <div class="callout pitfall">
+      <span class="callout-label">The low-cardinality shard key</span>
+      <p>Shard key is a status enum or country code. Some values dominate. Chunks of those values become jumbo and can't split. The fix is to extend with a high-cardinality tail (<code>_id</code>) to make every value splittable.</p>
+    </div>
+
+    <div class="callout pitfall">
+      <span class="callout-label">The hashed-but-never-queried key</span>
+      <p>Shard key is a hash of <code>user_id</code>; the application's hot queries don't include <code>user_id</code> at all. Every query scatter-gathers. The fix is to reshape the workload — or, with 4.4+, reshard onto a shard key the workload actually filters on.</p>
+    </div>
+
+    <div class="callout pitfall">
+      <span class="callout-label">Cross-shard transactions everywhere</span>
+      <p>Application uses transactions, but every transaction's operations span multiple shards. 2PC tax on every write. The fix is to align the data — within a tenant, within a customer — so the documents a transaction touches all live on the same shard.</p>
+    </div>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Sharding, in one card</h3>
+    <dl>
+      <dt>Components</dt>          <dd>Shards (replica sets) + config server set + <code>mongos</code> routers.</dd>
+      <dt>Shard key</dt>           <dd>High cardinality, even distribution, present in hot queries. Pick once, very carefully.</dd>
+      <dt>Ranged</dt>              <dd>Contiguous key ranges. Good for range queries; bad for monotonic keys.</dd>
+      <dt>Hashed</dt>              <dd>Even distribution. Range queries always scatter-gather.</dd>
+      <dt>Chunks</dt>              <dd>128 MB default. Splits when over; balancer moves them.</dd>
+      <dt>Jumbo</dt>               <dd>Chunk that can't split because too many docs share one shard-key value. Use a composite key.</dd>
+      <dt>Zones</dt>               <dd>Pin key ranges to specific shards. Geo, tiered storage, customer isolation.</dd>
+      <dt>Targeted vs scatter</dt> <dd>Targeted = shard key in filter, one shard. Scatter = no shard key, every shard.</dd>
+      <dt>Resharding</dt>          <dd>4.4+, online. Expensive but possible — shard key is no longer irreversible.</dd>
+      <dt>Don't shard early</dt>   <dd>Sharding is real operational weight. A strong replica set goes further than people assume.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/sharding/">Sharding overview</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/sharding-shard-key/">Shard keys</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/zone-sharding/">Zone sharding</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/sharding-reshard-a-collection/">Resharding</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="replica-sets-and-oplog.html">
+      <span class="label">← Previous</span>
+      <span class="title">Replica sets &amp; the oplog</span>
+    </a>
+    <a class="next" href="storage-and-change-streams.html">
+      <span class="label">Next →</span>
+      <span class="title">Storage &amp; change streams</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Profiling &amp; slow queries — MongoDB Study</title>
+  <meta name="description" content="The database profiler, db.currentOp(), $indexStats, and a workflow from slow-log line to fix.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Profiling</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Indexes</span>
+      <h1>Profiling &amp; slow queries, <em>from log line to fix</em></h1>
+      <p class="standfirst">A profiler that captures slow ops, a <code>currentOp</code> that catches them mid-flight, and a stats command that names the indexes nobody uses. The workflow is short, repeatable, and worth memorising.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">Performance work has two halves: <em>finding</em> the slow query, and <em>fixing</em> it. <code>explain()</code> handles the fix (see <a href="explain-and-planner.html">the previous chapter</a>). This one is about finding — the profiler, the slow-query log, the live <code>currentOp</code> snapshot, and the index usage report that tells you what's worth keeping.</p>
+  </section>
+
+  <section>
+    <h2>The slow-query log</h2>
+
+    <p>Every operation that takes longer than <code>slowms</code> (default 100 ms) lands in <code>mongod.log</code>, with the full filter, plan summary, and timing. This is on by default — no setup needed.</p>
+
+    <div class="example">
+      <p class="caption">A slow-query log line, prettified</p>
+<pre class="language-javascript" data-lang="log"><code>{
+  "t": { "$date": "2026-05-21T10:14:22.193Z" },
+  "s": "I", "c": "COMMAND",
+  "msg": "Slow query",
+  "attr": {
+    "type": "command",
+    "ns": "shop.orders",
+    "command": { "find": "orders", "filter": { "status": "open", "placed_at": { "$gte": "…" } } },
+    "planSummary": "COLLSCAN",
+    "keysExamined":  0,
+    "docsExamined":  1834291,
+    "nreturned":     412,
+    "durationMillis": 8421
+  }
+}</code></pre>
+    </div>
+
+    <p><code>planSummary: "COLLSCAN"</code>, eight seconds, 1.8 million documents examined for 412 returned. That's enough information to write the fix without ever touching the server. Pipe the log through <code>jq</code> or your log aggregator and filter on <code>msg == "Slow query"</code>.</p>
+  </section>
+
+  <section>
+    <h2>The database profiler</h2>
+
+    <p>For structured queryable storage of slow ops, enable the database profiler. It writes a document per slow op into a capped collection called <code>system.profile</code> inside each database.</p>
+
+    <div class="data-table">
+      <p class="caption">Profiler levels</p>
+      <table class="data">
+        <thead><tr><th>Level</th><th>Captures</th></tr></thead>
+        <tbody>
+          <tr><td>0</td><td>Off. Slow-log only.</td></tr>
+          <tr><td>1</td><td>Operations slower than <code>slowms</code>. The usual setting in production.</td></tr>
+          <tr><td>2</td><td><strong>Every</strong> operation. Diagnostic only — heavy.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">Turning it on and querying it</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// per-database
+db.setProfilingLevel(1, { slowms: 100, sampleRate: 1.0 });
+
+// what's slow, last hour, sorted by duration
+db.system.profile.find({
+  ts: { $gte: new Date(Date.now() - 3600e3) }
+}).sort({ millis: -1 }).limit(10);
+
+// turn off
+db.setProfilingLevel(0);</code></pre>
+    </div>
+
+    <p><code>system.profile</code> is a capped collection — it overwrites itself once full. On a busy database, default capacity holds only a few minutes of slow ops; resize it (drop the collection and re-create it bigger) if you need a longer window.</p>
+  </section>
+
+  <section>
+    <h2>db.currentOp() — what's running right now</h2>
+
+    <p>The slow log and the profiler are about completed ops. <code>currentOp</code> tells you what is happening this instant — useful when a query is hanging, when a backup is contending, or when you need to find and kill a runaway aggregation.</p>
+
+    <div class="example">
+      <p class="caption">Live operations longer than 1 second</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.currentOp({
+  active: true,
+  secs_running: { $gte: 1 },
+  ns: { $regex: "^shop\\." },
+  op: { $in: ["query", "command", "update", "remove", "getmore"] }
+});</code></pre>
+    </div>
+
+    <p>Useful fields per op: <code>opid</code> (handle for kill), <code>microsecs_running</code>, <code>ns</code>, <code>command</code>, <code>planSummary</code>, <code>waitingForLock</code>, <code>numYields</code>. A query stuck on <code>waitingForLock: true</code> is contending with a writer; a runaway aggregation with <code>planSummary: "COLLSCAN"</code> on a 100M-doc collection is a kill candidate:</p>
+
+    <div class="example">
+      <p class="caption">Killing a runaway</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.killOp(12345);                                    // 12345 = the opid</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>db.serverStatus() — the steady-state dashboard</h2>
+
+    <p>One command, a large response document, every key counter the server has. The fields worth knowing by name:</p>
+
+    <div class="data-table">
+      <p class="caption">serverStatus fields to watch</p>
+      <table class="data">
+        <thead><tr><th>Field</th><th>Tells you</th></tr></thead>
+        <tbody>
+          <tr><td><code>connections.current</code></td><td>Active client connections. Pool sizing problems show here.</td></tr>
+          <tr><td><code>opcounters</code></td><td>Inserts, queries, updates, deletes, getmore, commands. Rate-of-change tells you the workload mix.</td></tr>
+          <tr><td><code>globalLock.currentQueue</code></td><td>Readers/writers waiting on a global lock.</td></tr>
+          <tr><td><code>wiredTiger.cache</code></td><td>Bytes in cache, dirty bytes, evicted pages. The working-set health metric.</td></tr>
+          <tr><td><code>metrics.queryExecutor</code></td><td><code>scanned</code> (keys) and <code>scannedObjects</code> (docs). Ratios mirror those in <code>explain()</code>.</td></tr>
+          <tr><td><code>metrics.document</code></td><td><code>returned</code> vs <code>scanned</code> over time.</td></tr>
+          <tr><td><code>repl</code></td><td>Replication lag, oplog window, member states. See <a href="replica-sets-and-oplog.html">replica sets</a>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Don't read <code>serverStatus</code> by hand for a problem — feed it into Prometheus / Datadog / a monitoring tool and look at deltas. The interesting signal is almost always rate-of-change, not absolute value.</p>
+  </section>
+
+  <section>
+    <h2>mongostat and mongotop</h2>
+
+    <p>Two command-line utilities for live operation watching at one-second resolution.</p>
+
+    <div class="example">
+      <p class="caption">A 5-second poll</p>
+<pre class="language-bash" data-lang="shell"><code>mongostat --uri "mongodb://localhost:27017" 5
+mongotop  --uri "mongodb://localhost:27017" 5</code></pre>
+    </div>
+
+    <p><code>mongostat</code> shows ops/sec per type, queue lengths, network I/O, and the server's "%idle" estimate. <code>mongotop</code> shows time-per-collection — useful when you suspect one collection's writes are crowding out everything else.</p>
+  </section>
+
+  <section>
+    <h2>$indexStats — what's pulling its weight</h2>
+
+    <p>Every index ages: it was created for a query that mattered six months ago, the query has since been rewritten, the index lingers. <code>$indexStats</code> is the audit:</p>
+
+    <div class="example">
+      <p class="caption">Unused-since-restart indexes</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $indexStats: {} },
+  { $project: {
+      name: 1,
+      since:    "$accesses.since",
+      ops:      "$accesses.ops",
+      sizeMB:   { $round: [ { $divide: ["$spec.bsonSize", 1024 * 1024] }, 1 ] }
+  } },
+  { $sort: { ops: 1 } }
+]);</code></pre>
+    </div>
+
+    <p>An index with <code>ops: 0</code> across the full business cycle — including the weekly report job and the monthly billing batch — is a candidate to drop. Reset the counter by restarting the node; check again after a representative window.</p>
+
+    <div class="callout warning">
+      <span class="callout-label">Don't drop without a window</span>
+      <p>The counter starts at the last restart. If you check the day after a deploy, every index will look unused. The minimum honest window is one full week — and longer if you have monthly batch jobs.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>The fix workflow</h2>
+
+    <p>An opinionated, repeatable order of operations when you've got a slow query:</p>
+
+    <ol>
+      <li><strong>Reproduce it in a shell.</strong> Copy the filter from the log line; run it against the same database. If you can't reproduce, the log line is misleading or the workload has changed — investigate that first.</li>
+      <li><strong>Run <code>explain("executionStats")</code>.</strong> Look at the stage tree and the three counters.</li>
+      <li><strong>Diagnose:</strong>
+        <ul>
+          <li><code>COLLSCAN</code> → missing index. Add one ordered by ESR.</li>
+          <li><code>IXSCAN + SORT</code> → index is missing the sort column. Add it after the equality columns.</li>
+          <li><code>docsExamined ≫ nReturned</code> → residual filter not in the index. Add the residual column.</li>
+          <li><code>keysExamined ≫ nReturned</code> → bounds too loose. Add a leading equality column or partial filter.</li>
+        </ul>
+      </li>
+      <li><strong>Create the index in staging</strong>, re-run the query, confirm the plan is healthy.</li>
+      <li><strong>Build the index in production.</strong> Builds are hybrid (non-blocking) by default. Watch <code>currentOp</code> to track the build.</li>
+      <li><strong>Verify the plan cache picked it up.</strong> <code>db.coll.getPlanCache().clear()</code> if the old plan persists.</li>
+      <li><strong>Watch the slow log</strong> for the next traffic cycle to confirm the query no longer appears.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>The lurking-killer queries</h2>
+
+    <p>Three patterns that don't show up in the slow log because each instance is fast — but they collectively dominate:</p>
+
+    <ul>
+      <li><strong>The high-frequency point query under <code>slowms</code>.</strong> Each call is 5 ms, but it runs ten thousand times a second. Find them via <code>opcounters</code> rate-of-change and your driver's query-pattern telemetry.</li>
+      <li><strong>The N+1 inside an application loop.</strong> Looks fine per call; catastrophic per request. <code>mongotop</code> shows the collection getting hammered.</li>
+      <li><strong>The covered-then-uncovered query.</strong> A new field gets added to the projection that isn't in the index — the previously-covered plan now needs a FETCH. The slow log creeps up gradually.</li>
+    </ul>
+
+    <p>None of these are explain problems. They are observation problems — you need rates, not durations.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Profiling, in one card</h3>
+    <dl>
+      <dt>Slow log</dt>            <dd>On by default at <code>slowms</code>. Tail <code>mongod.log</code>, filter on <code>"Slow query"</code>.</dd>
+      <dt>Profiler</dt>            <dd>Level 1 captures slow ops into <code>system.profile</code>. Level 2 captures everything — diagnostic only.</dd>
+      <dt>currentOp</dt>           <dd>Live ops. <code>secs_running</code> threshold; <code>killOp(opid)</code> to terminate.</dd>
+      <dt>serverStatus</dt>        <dd>The everything-counter. Read deltas, not absolutes.</dd>
+      <dt>mongostat / mongotop</dt><dd>1-sec polling. Ops/sec per type; time per collection.</dd>
+      <dt>$indexStats</dt>         <dd>Per-index usage since start. <code>accesses.ops: 0</code> over a full cycle = drop candidate.</dd>
+      <dt>Workflow</dt>            <dd>Reproduce → <code>explain("executionStats")</code> → diagnose by stage + counters → fix → verify in slow log.</dd>
+      <dt>Lurking killers</dt>     <dd>Sub-<code>slowms</code> point queries at high rate, N+1, covered-to-uncovered drift.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/tutorial/manage-the-database-profiler/">Manage the database profiler</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/method/db.currentOp/"><code>db.currentOp()</code></a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/aggregation/indexStats/"><code>$indexStats</code></a></li>
+      <li><a href="https://www.mongodb.com/docs/database-tools/mongostat/"><code>mongostat</code></a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="explain-and-planner.html">
+      <span class="label">← Previous</span>
+      <span class="title">explain() &amp; the planner</span>
+    </a>
+    <a class="next" href="transactions.html">
+      <span class="label">Next →</span>
+      <span class="title">Transactions</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

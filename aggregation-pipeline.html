@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The aggregation pipeline — MongoDB Study</title>
+  <meta name="description" content="Stage-by-stage tour of $match, $group, $project, $unwind, $facet, the optimizer's reorderings, and the shape of $group's _id.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Aggregation</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Querying</span>
+      <h1>The aggregation pipeline, <em>or, MongoDB's answer to SQL</em></h1>
+      <p class="standfirst">A stream of documents in, a stream of documents out, and a chain of stages in between. Every analytical query and most transactional ones eventually become a pipeline — and once you internalize the stages, the language stops feeling foreign.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">An <strong>aggregation pipeline</strong> is an ordered array of <em>stages</em>. Each stage takes a stream of documents, transforms it, and passes it to the next. Most stages are pure transformations; a few (<code>$group</code>, <code>$sort</code>, <code>$bucket</code>) are blocking — they must read their entire input before producing output. The art is keeping the input small by the time you reach them.</p>
+  </section>
+
+  <section>
+    <h2>The stages, end to end</h2>
+
+    <div class="data-table">
+      <p class="caption">The stages you will actually use</p>
+      <table class="data">
+        <thead><tr><th>Stage</th><th>What it does</th><th>Blocking?</th></tr></thead>
+        <tbody>
+          <tr><td><code>$match</code></td><td>Filter. Same syntax as <code>find</code>.</td><td>No.</td></tr>
+          <tr><td><code>$project</code></td><td>Reshape, rename, compute fields.</td><td>No.</td></tr>
+          <tr><td><code>$addFields</code> / <code>$set</code></td><td>Add new fields without disturbing the rest.</td><td>No.</td></tr>
+          <tr><td><code>$unset</code></td><td>Drop fields.</td><td>No.</td></tr>
+          <tr><td><code>$group</code></td><td>Bucket by an expression; apply accumulators.</td><td><strong>Yes.</strong></td></tr>
+          <tr><td><code>$sort</code></td><td>Order. Indexable if it's the first stage.</td><td>Yes, unless it pushes into an index.</td></tr>
+          <tr><td><code>$limit</code> / <code>$skip</code></td><td>Slice.</td><td>No.</td></tr>
+          <tr><td><code>$unwind</code></td><td>One output doc per array element.</td><td>No.</td></tr>
+          <tr><td><code>$lookup</code></td><td>Left outer join. See <a href="lookup-and-joins.html">$lookup</a>.</td><td>No.</td></tr>
+          <tr><td><code>$replaceRoot</code> / <code>$replaceWith</code></td><td>Promote a sub-document to be the new root.</td><td>No.</td></tr>
+          <tr><td><code>$facet</code></td><td>Fork the pipeline; run several sub-pipelines on the same input.</td><td>Yes.</td></tr>
+          <tr><td><code>$bucket</code> / <code>$bucketAuto</code></td><td>Histogram by ranges.</td><td>Yes.</td></tr>
+          <tr><td><code>$count</code></td><td>Count documents; one-doc output.</td><td>Yes.</td></tr>
+          <tr><td><code>$out</code> / <code>$merge</code></td><td>Write results to a collection.</td><td>Yes.</td></tr>
+          <tr><td><code>$setWindowFields</code></td><td>Window functions — rolling sums, ranks, lags.</td><td>Yes.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>A worked pipeline</h2>
+
+    <p>"Top 5 customers by revenue this quarter, with name and email." In SQL that's a join, a group, a sort, a limit. In Mongo, the same shape:</p>
+
+    <div class="example">
+      <p class="caption">Top customers</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $match: {
+      placed_at: { $gte: ISODate("2026-04-01"), $lt: ISODate("2026-07-01") },
+      status:    "paid"
+  } },
+  { $group: {
+      _id:     "$customer_id",
+      revenue: { $sum: "$total" },
+      orders:  { $sum: 1 }
+  } },
+  { $sort:  { revenue: -1 } },
+  { $limit: 5 },
+  { $lookup: {
+      from: "customers",
+      localField: "_id",
+      foreignField: "_id",
+      as: "customer"
+  } },
+  { $unwind: "$customer" },                          // $lookup returns an array
+  { $project: {
+      _id: 0,
+      customer_id: "$_id",
+      name:    "$customer.name",
+      email:   "$customer.email",
+      revenue: 1,
+      orders:  1
+  } }
+]);</code></pre>
+    </div>
+
+    <p>Two things to notice. First, <code>$match</code> is up front — it has to be, so the planner can push it into an index. Second, the <code>$lookup</code> runs only after <code>$limit</code>, against five documents — not the entire order history. Putting the join earlier would have worked, and been catastrophically slower.</p>
+  </section>
+
+  <section>
+    <h2>The shape of $group._id</h2>
+
+    <p><code>$group</code>'s <code>_id</code> field is the grouping key. It can be:</p>
+
+    <ul>
+      <li>A single field reference: <code>"$customer_id"</code></li>
+      <li>A compound object: <code>{ customer: "$customer_id", month: { $month: "$placed_at" } }</code></li>
+      <li>An expression: <code>{ $dateTrunc: { date: "$placed_at", unit: "day" } }</code></li>
+      <li><code>null</code> — meaning "all documents into one group" (used to compute global aggregates)</li>
+    </ul>
+
+    <div class="example">
+      <p class="caption">Compound key, multiple accumulators</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $group: {
+      _id: {
+        customer: "$customer_id",
+        month:    { $dateTrunc: { date: "$placed_at", unit: "month" } }
+      },
+      revenue:    { $sum: "$total" },
+      first_item: { $first: "$items.0.sku" },        // requires upstream $sort
+      last_item:  { $last:  "$items.0.sku" },
+      avg_basket: { $avg:   { $size: "$items" } },
+      skus:       { $addToSet: "$items.sku" }        // de-duplicating accumulator
+  } }
+]);</code></pre>
+    </div>
+
+    <aside class="marginalia">
+      <span class="label">$first and $last need order</span>
+      <code>$first</code> and <code>$last</code> are well-defined only when the input to <code>$group</code> is sorted — otherwise "first" is whichever document arrived first, which depends on the plan. Put a <code>$sort</code> before the group if order matters.
+    </aside>
+  </section>
+
+  <section>
+    <h2>The accumulator catalogue</h2>
+
+    <div class="data-table">
+      <p class="caption">Accumulators usable in $group, $bucket, $setWindowFields</p>
+      <table class="data">
+        <thead><tr><th>Accumulator</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><code>$sum</code></td><td>Sum. <code>{ $sum: 1 }</code> is the count idiom.</td></tr>
+          <tr><td><code>$avg</code></td><td>Mean.</td></tr>
+          <tr><td><code>$min</code> / <code>$max</code></td><td>Extrema.</td></tr>
+          <tr><td><code>$first</code> / <code>$last</code></td><td>First / last by input order (sort beforehand).</td></tr>
+          <tr><td><code>$push</code></td><td>Collect into an array. Beware unbounded growth.</td></tr>
+          <tr><td><code>$addToSet</code></td><td>Collect distinct values into an array.</td></tr>
+          <tr><td><code>$stdDevPop</code> / <code>$stdDevSamp</code></td><td>Standard deviation.</td></tr>
+          <tr><td><code>$mergeObjects</code></td><td>Combine objects field-by-field.</td></tr>
+          <tr><td><code>$top</code> / <code>$bottom</code> / <code>$topN</code> / <code>$bottomN</code></td><td>N largest/smallest by a sort key — without an upstream sort.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>$unwind: flattening arrays</h2>
+
+    <p><code>$unwind</code> produces one output document for each element of an input array. It is the way you turn array-shaped data into row-shaped data so <code>$group</code> can see it.</p>
+
+    <div class="example">
+      <p class="caption">Per-item, not per-order</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $match:  { status: "paid" } },
+  { $unwind: "$items" },                              // one doc per line item
+  { $group:  {
+      _id: "$items.sku",
+      units:   { $sum: "$items.qty" },
+      revenue: { $sum: { $multiply: ["$items.qty", "$items.price"] } }
+  } },
+  { $sort: { revenue: -1 } }
+]);</code></pre>
+    </div>
+
+    <p>Options worth knowing: <code>{ path: "$items", preserveNullAndEmptyArrays: true }</code> keeps the parent document when the array is empty or missing (the SQL "LEFT JOIN" analogue), and <code>includeArrayIndex: "i"</code> exposes the array index as a new field.</p>
+  </section>
+
+  <section>
+    <h2>$facet: many pipelines, one pass</h2>
+
+    <p>When you need several aggregations of the same input — say a dashboard showing a count, a histogram, and a top-N at once — <code>$facet</code> runs them as parallel sub-pipelines without rescanning.</p>
+
+    <div class="example">
+      <p class="caption">Dashboard query</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $match: { placed_at: { $gte: ISODate("2026-05-01") } } },
+  { $facet: {
+      total:       [ { $count: "n" } ],
+      by_status:   [ { $group: { _id: "$status", n: { $sum: 1 } } } ],
+      top_5:       [ { $sort: { total: -1 } }, { $limit: 5 },
+                     { $project: { _id: 1, total: 1 } } ],
+      histogram:   [ { $bucket: {
+                         groupBy: "$total",
+                         boundaries: [0, 50, 100, 250, 500, 1000, 5000],
+                         default: "5000+",
+                         output: { n: { $sum: 1 } }
+                     } } ]
+  } }
+]);</code></pre>
+    </div>
+
+    <p>Caveat: each sub-pipeline must fit in 100 MB by default. <code>$facet</code> output is one document with one field per facet — the array shapes can get unwieldy. Don't use it as a way to glue together independent queries; use it when the input scan is the expensive part.</p>
+  </section>
+
+  <section>
+    <h2>$setWindowFields — windows without leaving Mongo</h2>
+
+    <p>Since 5.0. The equivalent of SQL's <code>OVER (PARTITION BY ... ORDER BY ...)</code>. Rolling sums, ranks, lags, leads — without writing application code to compute them.</p>
+
+    <div class="example">
+      <p class="caption">7-day rolling revenue per customer</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $match: { status: "paid" } },
+  { $setWindowFields: {
+      partitionBy: "$customer_id",
+      sortBy:      { placed_at: 1 },
+      output: {
+        rev_7d: {
+          $sum: "$total",
+          window: { range: [-7, "current"], unit: "day" }
+        },
+        rank: { $denseRank: {} },
+        prev_total: { $shift: { output: "$total", by: -1 } }
+      }
+  } }
+]);</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The optimizer's reorderings</h2>
+
+    <p>The pipeline you write is not necessarily the pipeline that runs. The optimizer will, when it's safe, do all of these:</p>
+
+    <ul>
+      <li><strong>Push <code>$match</code> before <code>$lookup</code>, <code>$unwind</code>, <code>$project</code>.</strong> Smaller stream sooner.</li>
+      <li><strong>Coalesce successive <code>$match</code> stages</strong> into one.</li>
+      <li><strong>Coalesce <code>$sort</code> + <code>$limit</code></strong> into a top-K, so the sort doesn't have to materialise the whole input.</li>
+      <li><strong>Push <code>$sort</code> before <code>$project</code></strong> when the sort key isn't being dropped.</li>
+      <li><strong>Use an index for the leading <code>$match</code> and <code>$sort</code></strong> if one matches.</li>
+    </ul>
+
+    <p>It will not reorder anything that would change the result. <code>$group</code> is a barrier — nothing crosses it. Run <code>explain()</code> on the pipeline (see <a href="explain-and-planner.html">explain &amp; the planner</a>) and look at the <code>stages</code> array to see what actually ran.</p>
+
+    <div class="callout note">
+      <span class="callout-label">Write the pipeline as if the optimizer didn't exist</span>
+      <p>Put <code>$match</code> first, blocking stages as late as possible, and <code>$lookup</code> after every filter you can apply pre-join. The optimizer's job is to fix the cases where you couldn't — not to rescue lazy pipelines.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>$out and $merge — materializing results</h2>
+
+    <p>Two terminal stages that write the pipeline's output to a collection.</p>
+
+    <ul>
+      <li><strong><code>$out</code></strong> — replaces the target collection. Atomic from the reader's point of view. Use for full rebuilds of a denormalized view.</li>
+      <li><strong><code>$merge</code></strong> — upserts row by row into the target. Configurable on conflict (replace, keep existing, merge fields, insert only, fail). Use for incremental updates.</li>
+    </ul>
+
+    <div class="example">
+      <p class="caption">On-demand materialized view</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $group: { _id: "$customer_id", revenue: { $sum: "$total" } } },
+  { $merge: {
+      into: "customer_revenue",
+      on: "_id",
+      whenMatched: "replace",
+      whenNotMatched: "insert"
+  } }
+]);</code></pre>
+    </div>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>The aggregation pipeline, in one card</h3>
+    <dl>
+      <dt><code>$match</code> first</dt>     <dd>Push filtering to the front. It's the only stage that uses an index after the first <code>$sort</code>.</dd>
+      <dt><code>$group._id</code></dt>      <dd>Single ref, compound object, or expression. <code>null</code> means "all rows".</dd>
+      <dt>Count idiom</dt>                  <dd><code>{ $sum: 1 }</code> in any accumulator slot.</dd>
+      <dt>Blocking stages</dt>              <dd><code>$group</code>, <code>$sort</code>, <code>$bucket</code>, <code>$facet</code>, <code>$setWindowFields</code>. Keep them late.</dd>
+      <dt><code>$sort</code> + <code>$limit</code></dt><dd>Coalesced to top-K. Cheap when limit is small.</dd>
+      <dt><code>$unwind</code></dt>         <dd>One doc per array element. <code>preserveNullAndEmptyArrays</code> for left-join shape.</dd>
+      <dt><code>$facet</code></dt>          <dd>Many sub-pipelines, one input scan. 100 MB per facet.</dd>
+      <dt><code>$lookup</code> after <code>$limit</code></dt><dd>Always. Join the few, not the many.</dd>
+      <dt>Windows</dt>                      <dd><code>$setWindowFields</code> for rolling sums, ranks, lags. 5.0+.</dd>
+      <dt>Materialize</dt>                  <dd><code>$out</code> = replace; <code>$merge</code> = upsert with conflict policy.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/aggregation/">Aggregation overview</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/aggregation-pipeline/">Pipeline stages reference</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/aggregation-pipeline-optimization/">Pipeline optimization</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/aggregation/setWindowFields/"><code>$setWindowFields</code></a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="crud-and-operators.html">
+      <span class="label">← Previous</span>
+      <span class="title">CRUD &amp; query operators</span>
+    </a>
+    <a class="next" href="lookup-and-joins.html">
+      <span class="label">Next →</span>
+      <span class="title">$lookup &amp; joining</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Schema validation — MongoDB Study</title>
+  <meta name="description" content="$jsonSchema, validation levels and actions, the foreign-key gap, and the partial-unique-index trick.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Schema validation</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Concurrency</span>
+      <h1>Schema validation, <em>the shape the database will enforce</em></h1>
+      <p class="standfirst">MongoDB will check structure at write time if you ask it to. Not foreign keys, not cross-collection consistency — but the fields, types, and value rules of a single document. Worth turning on for every collection that matters.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">"Schemaless" was a marketing line. Every production MongoDB application has a schema; the question is whether the database enforces it or the application code does. Schema validation lets the database refuse documents that don't match a <code>$jsonSchema</code> spec — at write time, in the engine, with no application code involved.</p>
+  </section>
+
+  <section>
+    <h2>$jsonSchema, in shape</h2>
+
+    <p>Validation rules are written in JSON Schema (a small subset, with MongoDB-specific extensions like <code>bsonType</code>). Attached to a collection at create time, or applied with <code>collMod</code> on an existing one.</p>
+
+    <div class="example">
+      <p class="caption">A typical validator</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.createCollection("users", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["_id", "email", "created_at"],
+      properties: {
+        _id:        { bsonType: "objectId" },
+        email:      { bsonType: "string", pattern: "^.+@.+\\..+$" },
+        name:       { bsonType: "string", maxLength: 200 },
+        tier:       { enum: ["free", "gold", "platinum"] },
+        created_at: { bsonType: "date" },
+        prefs: {
+          bsonType: "object",
+          properties: {
+            locale:    { bsonType: "string" },
+            timezone:  { bsonType: "string" }
+          },
+          additionalProperties: false                  // reject typos
+        }
+      },
+      additionalProperties: true                       // top-level: permissive
+    }
+  },
+  validationLevel:  "strict",
+  validationAction: "error"
+});</code></pre>
+    </div>
+
+    <p>The schema enforces three things at once: required fields are present, types are right, and the per-field constraints (regex, enum, range, length) hold. Anything <code>additionalProperties: false</code> rejects unknown fields — useful for tightening leaf objects without freezing the top-level document.</p>
+  </section>
+
+  <section>
+    <h2>Validation level and action</h2>
+
+    <div class="data-table">
+      <p class="caption">The two switches</p>
+      <table class="data">
+        <thead><tr><th>Setting</th><th>Value</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="2"><code>validationLevel</code></td><td><code>strict</code> (default)</td><td>Every insert and update is validated.</td></tr>
+          <tr><td><code>moderate</code></td><td>Inserts are validated; updates only when the existing document already matches the validator. Lets you add a validator without rejecting legacy data.</td></tr>
+          <tr><td rowspan="2"><code>validationAction</code></td><td><code>error</code> (default)</td><td>Reject violating writes.</td></tr>
+          <tr><td><code>warn</code></td><td>Log the violation but accept the write. The "audit mode" — useful when introducing a validator.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The introduction path on an existing collection is the same every time: start with <code>{ validationLevel: "moderate", validationAction: "warn" }</code>, watch the logs for violations, fix the data or relax the schema, then tighten to <code>{ strict, error }</code>.</p>
+
+    <div class="example">
+      <p class="caption">Tightening over time</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// step 1 — add a validator non-disruptively
+db.runCommand({
+  collMod: "users",
+  validator: { $jsonSchema: { /* ... */ } },
+  validationLevel:  "moderate",
+  validationAction: "warn"
+});
+
+// step 2 — once the warning log is clean, switch on enforcement
+db.runCommand({
+  collMod: "users",
+  validationLevel:  "strict",
+  validationAction: "error"
+});</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Polymorphism in validators</h2>
+
+    <p>Different document shapes in one collection? Use <code>oneOf</code> to branch on a discriminator field.</p>
+
+    <div class="example">
+      <p class="caption">Three notification types, one validator</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.createCollection("notifications", {
+  validator: {
+    $jsonSchema: {
+      oneOf: [
+        { bsonType: "object",
+          required: ["type", "to", "subject"],
+          properties: { type: { enum: ["email"] }, to: { bsonType: "string" },
+                        subject: { bsonType: "string" } } },
+        { bsonType: "object",
+          required: ["type", "to", "body"],
+          properties: { type: { enum: ["sms"] },   to: { bsonType: "string" },
+                        body: { bsonType: "string", maxLength: 160 } } },
+        { bsonType: "object",
+          required: ["type", "device_id", "title"],
+          properties: { type: { enum: ["push"] }, device_id: { bsonType: "string" },
+                        title: { bsonType: "string" } } }
+      ]
+    }
+  }
+});</code></pre>
+    </div>
+
+    <p>The validator now refuses an email-typed document missing a <code>subject</code>, or an SMS over 160 characters — but lets all three shapes coexist.</p>
+  </section>
+
+  <section>
+    <h2>What validation does not do</h2>
+
+    <p>Three big gaps relative to a relational system, all worth knowing:</p>
+
+    <div class="callout warning">
+      <span class="callout-label">No foreign keys</span>
+      <p>You cannot tell the database "<code>orders.customer_id</code> must reference a real <code>customers._id</code>." The validator runs against the single document being written; it has no access to other collections. Cross-collection invariants belong in the application — or, if they're tight, in a <a href="transactions.html">transaction</a> that does the check and the write together.</p>
+    </div>
+
+    <div class="callout warning">
+      <span class="callout-label">No cross-document checks</span>
+      <p>"Total of items must equal the order's total" can be expressed against fields within one document, but "this user can't have more than ten unconfirmed orders" cannot — it needs to count across documents. Same answer: application code.</p>
+    </div>
+
+    <div class="callout warning">
+      <span class="callout-label">Updates can be tricky</span>
+      <p>An <code>updateOne</code> with <code>$set: { email: 123 }</code> on a strict-validated collection will be rejected — good. But an <code>updateOne</code> that <em>removes</em> a required field with <code>$unset</code> will also be rejected — also good. Be aware that the validator runs over the post-update document, which can surprise application code that thought it was making a targeted change.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>The closest thing to UNIQUE: a unique index</h2>
+
+    <p>Validators don't do uniqueness. <a href="indexes.html">Unique indexes</a> do. The two together give you something close to <code>CHECK</code> + <code>UNIQUE</code> from SQL.</p>
+
+    <div class="example">
+      <p class="caption">Conditional uniqueness — partial unique index</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.createIndex(
+  { email: 1 },
+  { unique: true, partialFilterExpression: { deleted_at: null } }
+);
+// two soft-deleted users may share an email; two live users may not</code></pre>
+    </div>
+
+    <p>The combination of a <code>$jsonSchema</code> validator (types, required fields, value bounds) and a partial-unique index (conditional uniqueness) covers most of what database-enforced "schema" means in a relational sense. The validator catches malformed; the index catches duplicate.</p>
+  </section>
+
+  <section>
+    <h2>Inspecting and exporting validators</h2>
+
+    <div class="example">
+      <p class="caption">What's the current validator?</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.runCommand({ listCollections: 1, filter: { name: "users" } })
+  .cursor.firstBatch[0].options.validator;</code></pre>
+    </div>
+
+    <p>Keep the validator in source control as a JS or JSON file your deploy pipeline applies via <code>collMod</code>. Treat it like a migration — versioned, reviewed, rolled out by environment. A validator that diverges between staging and production is a class of incident you don't want to debug under pressure.</p>
+  </section>
+
+  <section>
+    <h2>Performance and the validator</h2>
+
+    <p>Validation runs on every write. It's cheap — a single document's worth of type and field checking — but it isn't free. Two practical considerations:</p>
+
+    <ul>
+      <li><strong>Keep regex patterns simple.</strong> A worst-case regex can dominate the cost of the write.</li>
+      <li><strong>Avoid <code>$where</code> and JavaScript validators.</strong> The legacy validator forms support arbitrary JS; they are slow, deprecated, and a security concern. Always use <code>$jsonSchema</code>.</li>
+    </ul>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Schema validation, in one card</h3>
+    <dl>
+      <dt>Spec</dt>                <dd><code>$jsonSchema</code>. <code>bsonType</code>, <code>required</code>, <code>properties</code>, <code>enum</code>, <code>pattern</code>, <code>oneOf</code>.</dd>
+      <dt>Level</dt>               <dd><code>strict</code> = every write. <code>moderate</code> = only docs already conforming.</dd>
+      <dt>Action</dt>              <dd><code>error</code> = reject. <code>warn</code> = log and accept.</dd>
+      <dt>Rollout</dt>             <dd>Add as <code>moderate</code> + <code>warn</code> → fix violations → tighten to <code>strict</code> + <code>error</code>.</dd>
+      <dt>Polymorphism</dt>        <dd><code>oneOf</code> branched on a discriminator field.</dd>
+      <dt>No FKs</dt>              <dd>Cross-collection constraints live in the application, or in a transaction.</dd>
+      <dt>Uniqueness</dt>          <dd>Not the validator's job. Use unique indexes (partial for conditional).</dd>
+      <dt>Inspect</dt>             <dd><code>db.runCommand({ listCollections: 1 })</code> → <code>options.validator</code>.</dd>
+      <dt>Version control</dt>     <dd>Keep validators in the repo. Treat them like migrations.</dd>
+      <dt>Avoid</dt>               <dd>Legacy <code>$where</code> and JS validators. Use <code>$jsonSchema</code>.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/core/schema-validation/">Schema validation</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/query/jsonSchema/"><code>$jsonSchema</code></a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/command/collMod/"><code>collMod</code></a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="read-write-concerns.html">
+      <span class="label">← Previous</span>
+      <span class="title">Read &amp; write concerns</span>
+    </a>
+    <a class="next" href="replica-sets-and-oplog.html">
+      <span class="label">Next →</span>
+      <span class="title">Replica sets &amp; the oplog</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

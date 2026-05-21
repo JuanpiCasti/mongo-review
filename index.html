@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MongoDB Study — a review</title>
+  <meta name="description" content="A personal study guide to MongoDB: the document model and BSON, the aggregation pipeline, the indexing rules that decide whether a query takes a millisecond or a minute, and the operational shape of replica sets and sharding.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <details class="chapter-menu"><summary>Chapters</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">A personal review · seventeen chapters</span>
+      <h1>MongoDB, <em>from the ground up</em></h1>
+      <p class="standfirst">Seventeen short chapters covering the parts of MongoDB worth knowing well — the document model and BSON types, the aggregation pipeline that replaces SQL, the indexing rules that decide whether a query takes a millisecond or a minute, the transaction and concurrency semantics, and the operational machinery of replica sets, sharding, and the oplog.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">This is a study reference, not a tutorial. Each chapter assumes you have used MongoDB before and want the engine-specific mental model — the ESR index rule, the write-concern matrix, the shard-key irreversibility, the difference between <code>$elemMatch</code> and a dotted path — laid out cleanly enough to <em>review</em>. Examples are short, run in <code>mongosh</code>, and copy-paste cleanly. Pitfalls are the ones that have actually cost engineers a weekend.</p>
+
+    <p>Read it cover to cover, or jump to whichever chapter you most need to refresh. Every chapter ends with a one-card cheat sheet for the next time you forget what <code>$ne</code> does to an index.</p>
+  </section>
+
+  <aside class="marginalia">
+    <span class="label">A note on versions</span>
+    Everything here targets MongoDB 7.0+. Where behaviour changed in a recent version (notably resharding in 5.0, time-series collections in 5.0, and the removal of map-reduce in favour of aggregation) it is called out in the relevant chapter.
+  </aside>
+
+  <section>
+    <h2><span class="num">Part One</span> Foundations</h2>
+
+    <div class="toc-grid">
+      <a class="toc-card" href="documents-and-bson.html">
+        <h3><em>Documents &amp; BSON</em></h3>
+        <p><code>ObjectId</code>, <code>Date</code>, <code>Decimal128</code> vs <code>Double</code>, the 16 MB document limit, null-vs-missing, and the type-bracketing rule in comparisons.</p>
+      </a>
+      <a class="toc-card" href="schema-and-modeling.html">
+        <h3><em>Schema design &amp; modeling</em></h3>
+        <p>Embed vs reference, the six classic patterns (Attribute, Bucket, Computed, Extended Reference, Outlier, Subset), and where MongoDB's lack of joins-as-first-class actually bites.</p>
+      </a>
+      <a class="toc-card" href="crud-and-operators.html">
+        <h3><em>CRUD &amp; query operators</em></h3>
+        <p><code>insertOne</code>, <code>find</code>, projection, upserts, the operator zoo (<code>$in</code>, <code>$elemMatch</code>, <code>$exists</code>, <code>$expr</code>), and the dot-notation surprises.</p>
+      </a>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">Part Two</span> Querying &amp; aggregation</h2>
+
+    <div class="toc-grid">
+      <a class="toc-card" href="aggregation-pipeline.html">
+        <h3><em>The aggregation pipeline</em></h3>
+        <p>Stage-by-stage tour: <code>$match</code>, <code>$group</code>, <code>$project</code>, <code>$unwind</code>, <code>$facet</code>, <code>$bucket</code>. The shape of <code>_id</code> in <code>$group</code> and the reorderings the optimizer is allowed to make.</p>
+      </a>
+      <a class="toc-card" href="lookup-and-joins.html">
+        <h3><em>$lookup &amp; joining</em></h3>
+        <p>Equality and pipeline <code>$lookup</code>, uncorrelated subqueries, <code>$graphLookup</code> for recursion, and when to denormalize instead.</p>
+      </a>
+      <a class="toc-card" href="array-updates.html">
+        <h3><em>Array &amp; embedded updates</em></h3>
+        <p>Positional operators (<code>$</code>, <code>$[]</code>, <code>$[&lt;id&gt;]</code>), <code>$push</code> / <code>$pull</code> / <code>$addToSet</code>, <code>arrayFilters</code>, and matching the element vs. matching the document.</p>
+      </a>
+      <a class="toc-card" href="geo-and-text-search.html">
+        <h3><em>Geospatial &amp; text search</em></h3>
+        <p><code>2dsphere</code> indexes, <code>$near</code> / <code>$geoWithin</code>, GeoJSON conventions, the built-in <code>text</code> index, and where it stops being enough.</p>
+      </a>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">Part Three</span> Indexes &amp; performance</h2>
+
+    <div class="toc-grid">
+      <a class="toc-card" href="indexes.html">
+        <h3><em>Index types</em></h3>
+        <p>Single, compound, multikey, text, 2dsphere, hashed, wildcard, partial, sparse, unique, TTL, collation, clustered. Which queries each one helps and which it doesn't.</p>
+      </a>
+      <a class="toc-card" href="compound-indexes-esr.html">
+        <h3><em>Compound indexes &amp; ESR</em></h3>
+        <p>Equality, Sort, Range in that order. Prefix usability, sort-direction matching, covered queries, and why index intersection rarely beats a designed compound.</p>
+      </a>
+      <a class="toc-card" href="explain-and-planner.html">
+        <h3><em>explain() &amp; the planner</em></h3>
+        <p><code>queryPlanner</code> vs <code>executionStats</code> vs <code>allPlansExecution</code>; <code>IXSCAN</code>, <code>FETCH</code>, <code>COLLSCAN</code>, <code>SORT</code>; <code>keysExamined</code> vs <code>docsExamined</code>; the plan cache.</p>
+      </a>
+      <a class="toc-card" href="profiling.html">
+        <h3><em>Profiling &amp; slow queries</em></h3>
+        <p>The database profiler, <code>db.currentOp()</code>, <code>$indexStats</code>, identifying unused indexes, and a workflow from log line to fix.</p>
+      </a>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">Part Four</span> Concurrency &amp; correctness</h2>
+
+    <div class="toc-grid">
+      <a class="toc-card" href="transactions.html">
+        <h3><em>Transactions</em></h3>
+        <p>Multi-document transactions, sessions, <code>withTransaction()</code> retry semantics, the 60-second default, and when single-document atomicity is enough.</p>
+      </a>
+      <a class="toc-card" href="read-write-concerns.html">
+        <h3><em>Read &amp; write concerns</em></h3>
+        <p><code>w: majority</code>, journaled writes, the four read concerns, read preferences, causal consistency, and how these compose with transactions.</p>
+      </a>
+      <a class="toc-card" href="schema-validation.html">
+        <h3><em>Schema validation</em></h3>
+        <p><code>$jsonSchema</code>, validation levels and actions, the foreign-key gap, and the partial-unique-index trick for conditional uniqueness.</p>
+      </a>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">Part Five</span> Architecture &amp; operations</h2>
+
+    <div class="toc-grid">
+      <a class="toc-card" href="replica-sets-and-oplog.html">
+        <h3><em>Replica sets &amp; the oplog</em></h3>
+        <p>Primary, secondary, arbiter; elections and the Raft-like protocol; the oplog as an idempotent log; sizing, rollback files, hidden / delayed / priority-zero members.</p>
+      </a>
+      <a class="toc-card" href="sharding.html">
+        <h3><em>Sharding</em></h3>
+        <p>The shard key as the only decision that matters, ranged vs hashed, jumbo chunks, the balancer, zones, <code>mongos</code> routing, and the failure modes of a bad shard key.</p>
+      </a>
+      <a class="toc-card" href="storage-and-change-streams.html">
+        <h3><em>Storage &amp; change streams</em></h3>
+        <p>WiredTiger snapshots, checkpoints, and cache; change streams and resume tokens; time-series collections, their buckets, and when to use them.</p>
+      </a>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">§</span> Suggested reading paths</h2>
+
+    <div class="callout note">
+      <span class="callout-label">If you have an interview tomorrow</span>
+      <p>Read <a href="documents-and-bson.html">documents &amp; BSON</a>, <a href="aggregation-pipeline.html">the aggregation pipeline</a>, <a href="compound-indexes-esr.html">ESR</a>, <a href="explain-and-planner.html">explain()</a>, <a href="replica-sets-and-oplog.html">replica sets</a>, and <a href="sharding.html">sharding</a>. Skim the cheat sheets first; come back for the worked examples.</p>
+    </div>
+
+    <div class="callout">
+      <span class="callout-label">If you're debugging a slow query</span>
+      <p>Start with <a href="explain-and-planner.html">explain() &amp; the planner</a>, then <a href="indexes.html">index types</a> and <a href="compound-indexes-esr.html">ESR</a>, then <a href="profiling.html">profiling</a> to confirm the fix in production.</p>
+    </div>
+
+    <div class="callout warning">
+      <span class="callout-label">If you're modeling a new collection</span>
+      <p>Read <a href="schema-and-modeling.html">schema design</a> and <a href="documents-and-bson.html">documents &amp; BSON</a> together, then <a href="lookup-and-joins.html">$lookup</a> for the cases where embedding loses, then <a href="schema-validation.html">schema validation</a> to lock the shape down.</p>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compound indexes &amp; ESR — MongoDB Study</title>
+  <meta name="description" content="Equality, Sort, Range — the rule that decides whether a compound index works.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Compound indexes &amp; ESR</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Indexes</span>
+      <h1>Compound indexes &amp; the ESR rule</h1>
+      <p class="standfirst">Equality, Sort, Range — in that order. One mnemonic that decides whether a compound index turns a query into a one-millisecond probe or a sixty-second scan.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">A compound index is one B-tree over a tuple of fields. The leaves are sorted by the first field, then by the second within each first-field group, then by the third within each second-field group, and so on. What the index can serve cheaply follows directly from that layout — and "ESR" is the rule of thumb that turns the layout into a column-ordering recipe.</p>
+  </section>
+
+  <section>
+    <h2>The rule, stated</h2>
+
+    <p>For a query that filters on multiple fields, optionally sorts, and optionally has a range predicate, the columns of a compound index should be arranged in this order:</p>
+
+    <ol>
+      <li><strong>E</strong>quality columns — fields the query pins to a single value.</li>
+      <li><strong>S</strong>ort columns — fields the query orders by.</li>
+      <li><strong>R</strong>ange columns — fields the query bounds with <code>$gt</code>, <code>$lt</code>, <code>$gte</code>, <code>$lte</code>, <code>$in</code> over many values, etc.</li>
+    </ol>
+
+    <p>Equality narrows the search to a contiguous subtree of the index. Within that subtree, the index is already sorted by the next column — so the sort is free. Within the sorted slice, the range can be walked as a single sequential scan. Put a range column before a sort column and the index can no longer serve the sort; put a sort column before an equality column and you've narrowed nothing.</p>
+  </section>
+
+  <section>
+    <h2>The canonical example</h2>
+
+    <div class="example">
+      <p class="caption">Filter by status, sort by date</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// the query:
+db.orders.find({ status: "open" }).sort({ placed_at: -1 }).limit(20);
+
+// the right index:
+db.orders.createIndex({ status: 1, placed_at: -1 });
+
+// the wrong one:
+db.orders.createIndex({ placed_at: -1, status: 1 });
+// → can scan placed_at in order, but then has to filter each row by status
+//   — no narrowing, full sort.</code></pre>
+    </div>
+
+    <p>The right index lets the planner descend to the <code>status: "open"</code> subtree, walk it in reverse order of <code>placed_at</code>, and stop after twenty rows. The wrong one walks the entire <code>placed_at</code> index, applying <code>status</code> as a residual filter — and that's after a full sort even if it returns the right answer.</p>
+  </section>
+
+  <section>
+    <h2>Adding a range</h2>
+
+    <p>Now the same query, plus a date range:</p>
+
+    <div class="example">
+      <p class="caption">E + S + R</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({
+  status:    "open",                                 // E
+  total:     { $gte: 100 }                           // R
+}).sort({ placed_at: -1 });                          // S
+
+db.orders.createIndex({ status: 1, placed_at: -1, total: 1 });
+//                       ^ E         ^ S            ^ R</code></pre>
+    </div>
+
+    <p>Why range last? Because a range predicate fans out — within the equality subtree, every value of the range column has its own slot. If the range column is <em>before</em> the sort column, the sort column is no longer in a single contiguous order; the index can't satisfy <code>sort</code> without a separate sort step.</p>
+  </section>
+
+  <section>
+    <h2>Sort direction matters</h2>
+
+    <p>Index direction (<code>1</code> or <code>-1</code>) interacts with <code>sort()</code> direction in a specific way: an index on <code>(a: 1, b: -1)</code> serves <code>sort({ a: 1, b: -1 })</code> directly, and also serves <code>sort({ a: -1, b: 1 })</code> by reading it backward. But it does <em>not</em> serve <code>sort({ a: 1, b: 1 })</code> — the directions have to either match exactly or both flip.</p>
+
+    <div class="example">
+      <p class="caption">Direction matching</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.createIndex({ a: 1, b: -1 });
+
+db.t.find({}).sort({ a: 1,  b: -1 });    // OK — forward
+db.t.find({}).sort({ a: -1, b:  1 });    // OK — backward
+db.t.find({}).sort({ a: 1,  b:  1 });    // NOT served — in-memory sort
+db.t.find({}).sort({ a: -1, b: -1 });    // NOT served — in-memory sort</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Prefix usability</h2>
+
+    <p>A compound index on <code>(a, b, c)</code> is usable for queries that filter:</p>
+
+    <ul>
+      <li><code>a</code> alone</li>
+      <li><code>a</code> and <code>b</code></li>
+      <li><code>a</code>, <code>b</code>, and <code>c</code></li>
+    </ul>
+
+    <p>It is <em>not</em> usable for queries that filter only <code>b</code>, or only <code>c</code>, or <code>b</code> and <code>c</code> without <code>a</code>. The leading column is mandatory. This is why "one index per (frequently queried, leading) field" is the discipline, not "one index per field."</p>
+
+    <aside class="marginalia">
+      <span class="label">Consolidation</span>
+      An index on <code>(a, b, c)</code> makes a single-field index on <code>(a)</code> redundant — but not single-field indexes on <code>(b)</code> or <code>(c)</code>. Drop the prefix duplicates, keep the suffixes.
+    </aside>
+  </section>
+
+  <section>
+    <h2>Covered queries</h2>
+
+    <p>An index is <em>covering</em> a query when every field referenced by the query — filter, sort, projection — is present in the index. The planner can answer entirely from the index, never touching the document on disk. This is the fastest plan MongoDB offers.</p>
+
+    <div class="example">
+      <p class="caption">Index that covers a projection</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.createIndex({ tenant_id: 1, email: 1 });
+
+db.users.find(
+  { tenant_id: 42 },
+  { _id: 0, email: 1 }                     // only fields the index has
+);
+// → COVERED. The plan is IXSCAN with no FETCH.</code></pre>
+    </div>
+
+    <p>The trap is <code>_id</code>: it's included by default in find projections, and unless <code>_id</code> is in the index, that's a field the index doesn't have, and the query falls back to a FETCH. Explicitly project <code>_id: 0</code> when you want covering.</p>
+
+    <p>Multikey indexes <em>cannot</em> cover queries that project the array field (because the array was decomposed into one entry per element — the index has lost the array shape). Be especially careful with covering on array-bearing fields.</p>
+  </section>
+
+  <section>
+    <h2>Index intersection — usually worse than a designed compound</h2>
+
+    <p>If you have separate indexes on <code>{ a: 1 }</code> and <code>{ b: 1 }</code>, the planner can sometimes intersect them: scan each, collect the matching row IDs, intersect the two sets, fetch the survivors. It works. It is almost always slower than a single compound index on <code>{ a: 1, b: 1 }</code>, because intersection means scanning two indexes instead of one and doing set operations in between.</p>
+
+    <p>Treat index intersection as a hint that you're missing a compound index, not as a design pattern. The exception is queries you cannot anticipate (an admin tool, ad-hoc analytics) — there, two single-field indexes and intersection are better than no plan at all.</p>
+  </section>
+
+  <section>
+    <h2>$in and the range column</h2>
+
+    <p><code>$in</code> with a small list of values is treated as a multi-point equality — the planner does one index probe per value and concatenates the results. With a long list (hundreds, thousands), it behaves more like a range and competes with sorting.</p>
+
+    <div class="example">
+      <p class="caption">$in interacting with sort</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.createIndex({ customer_id: 1, placed_at: -1 });
+
+// a few customers — multiple equality probes, sort follows each probe
+db.orders.find({ customer_id: { $in: [1, 2, 3] } })
+         .sort({ placed_at: -1 });            // typically fine
+
+// many customers — planner may decide an in-memory sort is cheaper
+db.orders.find({ customer_id: { $in: bigList } })
+         .sort({ placed_at: -1 });            // may not use the index sort</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The "interesting" left-side prefix</h2>
+
+    <p>When several queries hit the same collection, design compound indexes around the most-restrictive leading column you can share. A tenant-scoped multitenant app almost always wants <code>tenant_id</code> as the leading column of every compound, because every query filters on it and the rest of the access patterns vary.</p>
+
+    <div class="example">
+      <p class="caption">Multitenant — tenant_id always leads</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.invoices.createIndex({ tenant_id: 1, status: 1, due_at: 1 });
+db.invoices.createIndex({ tenant_id: 1, customer_id: 1, placed_at: -1 });
+db.invoices.createIndex({ tenant_id: 1, total: 1 });</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Hinting — only when you must</h2>
+
+    <p>The planner picks an index by running multiple candidate plans for a brief race and caching the winner. Sometimes it picks badly — especially after a schema change, or when statistics are unrepresentative. <code>hint()</code> forces an index.</p>
+
+    <div class="example">
+      <p class="caption">A hint, applied surgically</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({ status: "open", placed_at: { $gte: cutoff } })
+         .hint({ status: 1, placed_at: -1 });</code></pre>
+    </div>
+
+    <p>Hints are a tactical fix, not a design pattern. If a query needs a hint to be fast, the underlying issue is usually a stale plan cache (clear it with <code>db.orders.getPlanCache().clear()</code>) or a missing/wrong index — fix that and remove the hint.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Compound indexes &amp; ESR, in one card</h3>
+    <dl>
+      <dt>ESR</dt>                 <dd>Equality, Sort, Range — in that column order.</dd>
+      <dt>Range last</dt>          <dd>Otherwise the sort can't be served by the index.</dd>
+      <dt>Direction</dt>           <dd>Sort directions must match the index exactly, or all flip together.</dd>
+      <dt>Prefix only</dt>         <dd>Compound on <code>(a, b, c)</code> serves filters that include <code>a</code> (and optionally <code>b</code>, then <code>c</code>).</dd>
+      <dt>Covered query</dt>       <dd>Every field (filter + sort + projection) is in the index. Project <code>_id: 0</code>.</dd>
+      <dt>Multikey can't cover</dt><dd>Arrays lose their shape in the index — projecting them forces a FETCH.</dd>
+      <dt>Intersection</dt>        <dd>Usually a sign of a missing compound, not a design pattern.</dd>
+      <dt>Tenant-leading</dt>      <dd>In multitenant systems, every compound starts with the tenant key.</dd>
+      <dt>Hints</dt>               <dd>Tactical only. If you need one in steady state, fix the index.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-rule/">The ESR rule (official)</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/index-compound/">Compound indexes</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/query-optimization/#std-label-read-operations-covered-query">Covered queries</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="indexes.html">
+      <span class="label">← Previous</span>
+      <span class="title">Index types</span>
+    </a>
+    <a class="next" href="explain-and-planner.html">
+      <span class="label">Next →</span>
+      <span class="title">explain() &amp; the planner</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

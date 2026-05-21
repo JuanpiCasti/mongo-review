@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Transactions — MongoDB Study</title>
+  <meta name="description" content="Multi-document transactions, sessions, withTransaction retry semantics, the 60-second default, and when not to use one.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Transactions</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Concurrency</span>
+      <h1>Transactions, <em>or, when the document boundary isn't enough</em></h1>
+      <p class="standfirst">Multi-document, multi-collection, multi-shard ACID with snapshot isolation. Powerful, available since 4.0/4.2, and often the wrong tool — the right answer in MongoDB is usually to model the change so it lands in one document.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">A <strong>transaction</strong> in MongoDB is a session-scoped group of operations that commits or rolls back atomically, reading from a consistent snapshot of the database. They're free of the usual relational caveats — they exist, they work, they cross shards. They also have a 60-second clock, real performance cost, and a single best practice: <em>avoid them when single-document atomicity already gives you the guarantee you need</em>.</p>
+  </section>
+
+  <section>
+    <h2>The single-document guarantee</h2>
+
+    <p>Every write that modifies a single document — every <code>updateOne</code>, every <code>findOneAndUpdate</code>, every <code>insertOne</code>, every <code>replaceOne</code> — is atomic. No other operation can observe a partial update. This guarantee covers most of what relational developers reach for transactions to achieve: increment-and-check, append-and-cap, read-then-conditionally-write.</p>
+
+    <div class="example">
+      <p class="caption">Atomic without a transaction</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// "Increment the counter and append a log entry — atomic."
+db.counters.updateOne(
+  { _id: "orders" },
+  {
+    $inc:  { count: 1 },
+    $push: { events: { at: new Date(), by: "ada" } }
+  }
+);
+// Both happen, or neither. No transaction needed.</code></pre>
+    </div>
+
+    <p>The shape of MongoDB modeling — embed when accessed together — makes this guarantee load-bearing. A schema that requires changes across two documents to be atomic is, sometimes, a schema that should have been one document.</p>
+  </section>
+
+  <section>
+    <h2>When you actually need a transaction</h2>
+
+    <p>Three patterns. They are rarer than people assume.</p>
+
+    <ul>
+      <li><strong>Move-between-accounts.</strong> Debit one document, credit another. The two changes have to commit together.</li>
+      <li><strong>Multi-collection invariants.</strong> An order in <code>orders</code> and an inventory decrement in <code>products</code> — both, or neither.</li>
+      <li><strong>Sequential dependent writes</strong> where a failure mid-sequence would leave the system in a state the application can't recover from on its own (and idempotent retries aren't sufficient).</li>
+    </ul>
+
+    <p>Outside these, the answer is usually modeling. The transaction is the last resort, not the default.</p>
+  </section>
+
+  <section>
+    <h2>The session-scoped API</h2>
+
+    <p>Transactions live inside a <em>session</em>. The driver exposes one, you start a transaction on it, every operation is passed the session, you commit or abort.</p>
+
+    <div class="example">
+      <p class="caption">The bare API — don't use this directly in production</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const session = db.getMongo().startSession();
+session.startTransaction({
+  readConcern:  { level: "snapshot" },
+  writeConcern: { w: "majority" }
+});
+
+try {
+  const accounts = session.getDatabase("bank").accounts;
+  accounts.updateOne({ _id: "a" }, { $inc: { balance: -100 } });
+  accounts.updateOne({ _id: "b" }, { $inc: { balance:  100 } });
+
+  // a check inside the transaction, on the snapshot
+  const a = accounts.findOne({ _id: "a" });
+  if (a.balance &lt; 0) throw new Error("overdraft");
+
+  session.commitTransaction();
+} catch (e) {
+  session.abortTransaction();
+  throw e;
+} finally {
+  session.endSession();
+}</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>withTransaction() — the helper you should actually use</h2>
+
+    <p>Every official driver exposes <code>withTransaction()</code> (the shell calls it <code>session.withTransaction()</code>). It wraps the API above with the correct retry semantics for transient errors. <strong>Use it.</strong> The bare API is for people writing drivers.</p>
+
+    <div class="example">
+      <p class="caption">The transfer, written correctly</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const session = db.getMongo().startSession();
+
+try {
+  session.withTransaction(() =&gt; {
+    const accounts = session.getDatabase("bank").accounts;
+
+    accounts.updateOne({ _id: "a" }, { $inc: { balance: -100 } }, { session });
+    accounts.updateOne({ _id: "b" }, { $inc: { balance:  100 } }, { session });
+
+    const a = accounts.findOne({ _id: "a" }, { session });
+    if (a.balance &lt; 0) throw new Error("overdraft");
+  }, {
+    readConcern:  { level: "snapshot" },
+    writeConcern: { w: "majority", wtimeout: 5000 }
+  });
+} finally {
+  session.endSession();
+}</code></pre>
+    </div>
+
+    <p>What <code>withTransaction</code> does for you: catches <em>transient transaction errors</em> (concurrent commit conflicts, primary stepdowns, network blips) and retries the whole callback automatically — until either it succeeds, the callback throws a non-transient error, or 120 seconds elapse on the client side.</p>
+  </section>
+
+  <section>
+    <h2>Snapshot isolation</h2>
+
+    <p>Default read concern inside a transaction is <code>snapshot</code>. Every read sees the same point-in-time view of the database — concurrent writes by other clients are invisible until the transaction commits. Two transactions reading and writing the same documents may collide; the slower one fails with a <em>write conflict</em> and is retried (transparently, if you used <code>withTransaction</code>).</p>
+
+    <div class="callout note">
+      <span class="callout-label">Reads inside the txn see your own writes</span>
+      <p>A transaction sees its own pending writes. A <code>find</code> after an <code>updateOne</code> inside the same transaction will reflect the update. This is the "read your writes" guarantee, and it's why the overdraft check above works.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>The 60-second clock</h2>
+
+    <p>Transactions have a hard server-side time limit, default 60 seconds (<code>transactionLifetimeLimitSeconds</code>). At the limit the transaction is forcibly aborted. This is not a tuning knob you should reach for — it's a guard against runaway transactions holding locks and oplog space indefinitely. If your transaction can't finish in 60 seconds, the work belongs in a job queue, not a transaction.</p>
+
+    <p>Other limits worth knowing:</p>
+
+    <ul>
+      <li>The transaction's <em>oplog entry</em> — the single oplog record that describes the whole transaction — is capped at 16 MB. Big transactions either chunk themselves or use the <em>multi-document oplog</em> format (4.4+) which removes this cap.</li>
+      <li>A transaction holds locks for its duration. Long transactions over hot documents are how you produce mysterious latency spikes for unrelated queries.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Transient vs unknown-result errors</h2>
+
+    <p>When a transaction fails, the error has a label that tells you what to do:</p>
+
+    <div class="data-table">
+      <p class="caption">Transaction error labels</p>
+      <table class="data">
+        <thead><tr><th>Label</th><th>Meaning</th><th>What to do</th></tr></thead>
+        <tbody>
+          <tr><td><code>TransientTransactionError</code></td><td>Conflict, transient network issue, stepdown.</td><td>Retry the whole transaction (<code>withTransaction</code> does this for you).</td></tr>
+          <tr><td><code>UnknownTransactionCommitResult</code></td><td>Commit was attempted; outcome is unknown (network drop after sending).</td><td>Retry the <em>commit</em> — it's idempotent. Don't retry the body.</td></tr>
+          <tr><td>(neither)</td><td>A real application error.</td><td>Don't retry. Propagate.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The drivers handle both labels automatically inside <code>withTransaction</code>. If you're writing the bare-API form, you must check the labels and retry the right thing.</p>
+  </section>
+
+  <section>
+    <h2>Cross-shard transactions</h2>
+
+    <p>Transactions span shards. The cost is real: a cross-shard transaction does a two-phase commit, which adds round trips and broadens the failure surface. For sharded clusters:</p>
+
+    <ul>
+      <li>If every operation in the transaction targets the same shard (i.e. the same shard-key prefix), it stays single-shard and is fast.</li>
+      <li>If they target multiple shards, you pay the 2PC tax — milliseconds added, more failure modes.</li>
+      <li>If they target many shards, you're using transactions as a substitute for modeling. Reconsider.</li>
+    </ul>
+
+    <div class="callout pitfall">
+      <span class="callout-label">First-shard-creates-the-collection rule</span>
+      <p>Inside a transaction on a sharded cluster, you cannot create a collection — and writing to a collection that doesn't yet exist on a shard creates it as a side effect. Either create the collection beforehand, or work with collections that already exist on every shard the transaction touches.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>What you can't do inside a transaction</h2>
+
+    <ul>
+      <li>Run DDL: no <code>createCollection</code>, no <code>createIndex</code>, no <code>drop</code>. (Some of this loosened in recent versions for unsharded collections, but treat DDL-outside-transactions as the rule.)</li>
+      <li>Read from the oplog or run admin commands.</li>
+      <li>Use <code>$out</code> or <code>$merge</code> aggregation stages.</li>
+      <li>Run on a standalone <code>mongod</code> — transactions require a replica set (which an Atlas cluster always is, and a local dev cluster almost always isn't unless you ran <code>mongod --replSet</code>).</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>The performance cost</h2>
+
+    <p>A transaction is more expensive than the equivalent operations outside one, in three ways:</p>
+
+    <ol>
+      <li><strong>Snapshot bookkeeping.</strong> The server keeps the historical view alive for the transaction's lifetime — that's extra memory, and pressure on WiredTiger.</li>
+      <li><strong>Lock duration.</strong> Locks held over the whole transaction; concurrent writers may conflict and retry.</li>
+      <li><strong>Two-phase commit on cross-shard transactions.</strong> Extra round trips, extra latency.</li>
+    </ol>
+
+    <p>Single-document writes have none of these costs. The "transaction is rare and special" mental model from relational databases inverts in MongoDB — there, transactions are ubiquitous and cheap; here they're explicit and worth thinking about.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Transactions, in one card</h3>
+    <dl>
+      <dt>Single-doc atomicity</dt><dd>Every single-doc write is already atomic. Usually that's enough.</dd>
+      <dt>Use a transaction when</dt><dd>Multi-doc move-between, multi-collection invariant, or sequenced dependent writes.</dd>
+      <dt>Always use</dt>          <dd><code>withTransaction(...)</code>. The bare API is for driver authors.</dd>
+      <dt>Defaults</dt>            <dd><code>readConcern: "snapshot"</code>, <code>writeConcern: { w: "majority" }</code>. Snapshot isolation.</dd>
+      <dt>Read your writes</dt>    <dd>Reads inside the txn see its pending writes.</dd>
+      <dt>60-second clock</dt>     <dd>Hard server limit. Long work belongs in a job queue, not a txn.</dd>
+      <dt>Error labels</dt>        <dd><code>TransientTransactionError</code> → retry body. <code>UnknownTransactionCommitResult</code> → retry commit.</dd>
+      <dt>Cross-shard</dt>        <dd>2PC tax. Single-shard txns are cheap; multi-shard adds latency and failure modes.</dd>
+      <dt>No DDL inside</dt>      <dd>No <code>createCollection</code>, no <code>createIndex</code>, no <code>$out</code>/<code>$merge</code>.</dd>
+      <dt>Standalone?</dt>        <dd>Not allowed. Transactions need a replica set.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/core/transactions/">Transactions overview</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/transactions-in-applications/">Transactions in applications</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/transactions-production-consideration/">Production considerations</a></li>
+      <li><a href="read-write-concerns.html">Read &amp; write concerns</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="profiling.html">
+      <span class="label">← Previous</span>
+      <span class="title">Profiling &amp; slow queries</span>
+    </a>
+    <a class="next" href="read-write-concerns.html">
+      <span class="label">Next →</span>
+      <span class="title">Read &amp; write concerns</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

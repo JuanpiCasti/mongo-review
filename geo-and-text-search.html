@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Geospatial &amp; text search — MongoDB Study</title>
+  <meta name="description" content="2dsphere indexes, $near / $geoWithin, GeoJSON, the text index, and where it stops being enough.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Geospatial &amp; text</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Querying</span>
+      <h1>Geospatial &amp; text search, <em>the built-in workhorses</em></h1>
+      <p class="standfirst">A <code>2dsphere</code> index for the surface of the Earth and a single <code>text</code> index for stem-and-stop search. Both are good enough for most applications — and both have a clear point at which you should reach for something else.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">MongoDB ships with two specialized search families: <strong>geospatial</strong> (for points, polygons, and proximity) and <strong>text</strong> (for natural-language matching with stemming and stop-word removal). They share a property: a focused, easy-to-use surface that covers 80% of cases — and a cliff beyond which the answer is "use a dedicated search engine."</p>
+  </section>
+
+  <section>
+    <h2>GeoJSON and the 2dsphere index</h2>
+
+    <p>Locations are stored as <a href="https://geojson.org/">GeoJSON</a> objects: a <code>type</code> and a <code>coordinates</code> array. Crucially, GeoJSON coordinates are <code>[longitude, latitude]</code> — the opposite of the order most humans speak in. Get it wrong and queries return nothing, with no error.</p>
+
+    <div class="example">
+      <p class="caption">Inserting points and creating the index</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.places.insertMany([
+  { name: "Eiffel Tower",  loc: { type: "Point", coordinates: [2.2945,  48.8584] } },
+  { name: "Sydney Opera",  loc: { type: "Point", coordinates: [151.2153,-33.8568] } },
+  { name: "Statue of Lib", loc: { type: "Point", coordinates: [-74.0445, 40.6892] } }
+]);
+
+db.places.createIndex({ loc: "2dsphere" });</code></pre>
+    </div>
+
+    <p>The <code>2dsphere</code> index treats coordinates as spherical — distances, intersections, and containment all account for Earth's curvature. The older <code>2d</code> index is planar and exists only for legacy data; new collections always want <code>2dsphere</code>.</p>
+  </section>
+
+  <section>
+    <h2>The geo query operators</h2>
+
+    <div class="data-table">
+      <p class="caption">What each operator answers</p>
+      <table class="data">
+        <thead><tr><th>Operator</th><th>Question</th></tr></thead>
+        <tbody>
+          <tr><td><code>$near</code></td><td>Nearest first. Returns sorted by distance. Requires a <code>2dsphere</code> index.</td></tr>
+          <tr><td><code>$nearSphere</code></td><td>Same, with explicit spherical semantics. Use this by default.</td></tr>
+          <tr><td><code>$geoWithin</code></td><td>Inside this polygon / circle / multipolygon.</td></tr>
+          <tr><td><code>$geoIntersects</code></td><td>This shape and that shape overlap.</td></tr>
+          <tr><td><code>$centerSphere</code></td><td>Inside this radius (in radians) around a point — used inside <code>$geoWithin</code>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">The three queries you'll write</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// "places within 2 km of me, nearest first"
+db.places.find({
+  loc: {
+    $near: {
+      $geometry:    { type: "Point", coordinates: [2.3522, 48.8566] },
+      $maxDistance: 2000                                // metres
+    }
+  }
+});
+
+// "places inside this neighbourhood polygon"
+db.places.find({
+  loc: { $geoWithin: { $geometry: {
+    type: "Polygon",
+    coordinates: [[ [2.30,48.85],[2.36,48.85],[2.36,48.87],[2.30,48.87],[2.30,48.85] ]]
+  } } }
+});
+
+// "places within 5 km" without sorting (cheaper than $near for large radii)
+db.places.find({
+  loc: { $geoWithin: { $centerSphere: [ [2.3522, 48.8566], 5 / 6378.1 ] } }
+});</code></pre>
+    </div>
+
+    <aside class="marginalia">
+      <span class="label">$near vs $geoWithin</span>
+      <code>$near</code> always sorts by distance — useful for "show me the nearest 20." <code>$geoWithin</code> doesn't sort — cheaper when you just need "everything in this region." Use the one whose output you actually need.
+    </aside>
+  </section>
+
+  <section>
+    <h2>$geoNear in the aggregation pipeline</h2>
+
+    <p><code>$geoNear</code> is the aggregation-stage equivalent of <code>$near</code>, with two advantages: it must be the first stage of a pipeline (giving it a clean index-friendly position), and it can attach the computed distance to each output document.</p>
+
+    <div class="example">
+      <p class="caption">Distance from a search origin</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.places.aggregate([
+  { $geoNear: {
+      near:           { type: "Point", coordinates: [2.3522, 48.8566] },
+      distanceField:  "distance_m",
+      maxDistance:    5000,
+      spherical:      true,
+      query:          { category: "cafe" }              // pre-filter
+  } },
+  { $limit: 20 }
+]);</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The text index</h2>
+
+    <p>MongoDB has one (1) text index per collection — and that single index can cover multiple fields, weighted differently. It does language-aware tokenization, stemming, stop-word removal, and case-insensitive matching, for ~15 languages.</p>
+
+    <div class="example">
+      <p class="caption">Indexing two fields with weights</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.articles.createIndex(
+  { title: "text", body: "text" },
+  {
+    weights: { title: 5, body: 1 },
+    default_language: "english",
+    name: "articles_text"
+  }
+);</code></pre>
+    </div>
+
+    <p>Once created, queries use <code>$text</code>. There is no field selector — <code>$text</code> implicitly searches every field included in the text index.</p>
+
+    <div class="example">
+      <p class="caption">Searching, scoring, sorting by relevance</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.articles.find(
+  { $text: { $search: "mongodb aggregation pipeline" } },
+  { score: { $meta: "textScore" }, title: 1 }
+).sort({ score: { $meta: "textScore" } });
+
+// phrases (quoted), exclusions (-), language override
+db.articles.find({ $text: { $search: "\"map reduce\" -hadoop", $language: "english" } });</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>What the text index does — and doesn't</h2>
+
+    <div class="data-table">
+      <p class="caption">Capabilities of the built-in text index</p>
+      <table class="data">
+        <thead><tr><th>Does</th><th>Does not</th></tr></thead>
+        <tbody>
+          <tr><td>Tokenization, stemming, stop-words.</td><td>Phrase scoring beyond exact quoted match.</td></tr>
+          <tr><td>Per-language analysis (snowball stemmers).</td><td>Synonyms.</td></tr>
+          <tr><td>Field weighting.</td><td>Fuzzy / typo-tolerant search.</td></tr>
+          <tr><td>Phrase queries.</td><td>Faceting on token fields.</td></tr>
+          <tr><td>Negation.</td><td>Custom analyzers, ngrams.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>If you need fuzzy matching, autocomplete, faceted search, or custom analyzers, you've outgrown the built-in. The usual graduations: Atlas Search (Lucene-backed, hosted), or stream changes via <a href="storage-and-change-streams.html">change streams</a> into Elasticsearch / OpenSearch / Meilisearch.</p>
+  </section>
+
+  <section>
+    <h2>Regex as the poor man's text search</h2>
+
+    <p>For substring queries that don't need ranking, a plain regex on an indexed string field is fine — <em>if</em> it's anchored.</p>
+
+    <div class="example">
+      <p class="caption">Prefix regex uses the index; substring regex does not</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.find({ email: /^ada@/ });           // index scan — fast
+db.users.find({ email: /@example\.com$/ });  // collection scan — slow
+db.users.find({ email: /lovelace/ });        // collection scan — slow
+
+// case-insensitive: also kills the index unless you have a case-insensitive index
+db.users.find({ email: /^Ada@/i });          // not indexed
+db.users.createIndex({ email: 1 }, { collation: { locale: "en", strength: 2 } });
+db.users.find({ email: /^Ada@/ }).collation({ locale: "en", strength: 2 });
+// → now uses the index</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Combining geo and text</h2>
+
+    <p>You can. The text index and the 2dsphere index can co-exist on the same collection, and a query can use one alongside an equality predicate served by the other. But <code>$near</code> and <code>$text</code> in the same query is restricted — <code>$near</code> requires sorting by distance, and so does ranked text search by score. Use <code>$geoWithin</code> + <code>$text</code> together if you want both; you give up distance-ordering.</p>
+
+    <div class="example">
+      <p class="caption">"Cafés in this neighbourhood matching 'flat white'"</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.places.find({
+  loc:   { $geoWithin: { $centerSphere: [ [2.35, 48.85], 1 / 6378.1 ] } },
+  $text: { $search: "flat white" }
+}, { score: { $meta: "textScore" } }).sort({ score: { $meta: "textScore" } });</code></pre>
+    </div>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Geo &amp; text search, in one card</h3>
+    <dl>
+      <dt>GeoJSON order</dt>       <dd><code>[longitude, latitude]</code>. Wrong order returns no error and no rows.</dd>
+      <dt>2dsphere</dt>            <dd>Always. <code>2d</code> is planar and legacy.</dd>
+      <dt><code>$near</code></dt>  <dd>Sorted by distance. <code>$maxDistance</code> in metres for GeoJSON.</dd>
+      <dt><code>$geoWithin</code></dt><dd>Inside a region, unsorted, cheap.</dd>
+      <dt><code>$geoNear</code></dt><dd>Aggregation first stage. Attaches <code>distanceField</code>.</dd>
+      <dt>Text index</dt>          <dd>One per collection. Multi-field, weighted.</dd>
+      <dt>Text query</dt>          <dd><code>$text: { $search: "..." }</code>. Phrases in quotes, <code>-</code> excludes.</dd>
+      <dt>Text relevance</dt>      <dd>Project <code>{ score: { $meta: "textScore" } }</code> and sort by it.</dd>
+      <dt>Regex</dt>               <dd>Anchored prefix uses the index. Unanchored or case-insensitive (without collation) doesn't.</dd>
+      <dt>Graduate when</dt>       <dd>You need fuzzy, synonyms, autocomplete, facets, custom analyzers.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/geospatial-queries/">Geospatial queries</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/text-search/">Text search</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/index-text/">Text indexes</a></li>
+      <li><a href="https://geojson.org/">The GeoJSON spec</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="array-updates.html">
+      <span class="label">← Previous</span>
+      <span class="title">Array &amp; embedded updates</span>
+    </a>
+    <a class="next" href="indexes.html">
+      <span class="label">Next →</span>
+      <span class="title">Index types</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

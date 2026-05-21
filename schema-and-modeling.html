@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Schema design &amp; modeling — MongoDB Study</title>
+  <meta name="description" content="Embed vs reference, the classic modeling patterns, and where joins-by-default actually bite.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Schema design</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Foundations</span>
+      <h1>Schema design, <em>or, the decision that outlasts your code</em></h1>
+      <p class="standfirst">MongoDB has no joins-by-default and no foreign keys, so the schema is the query plan. Six patterns cover most of what you'll model — and the rules for when to embed and when to reference are simpler than the folklore suggests.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">"Schemaless" is marketing. Every working MongoDB application has a schema; it just lives in the application code instead of the database. The question is not whether to design one — it's whether to design it deliberately. The first decision, on every collection, is the same: <strong>embed or reference?</strong></p>
+  </section>
+
+  <section>
+    <h2>The embed-vs-reference rule of thumb</h2>
+
+    <p>Three questions, asked in order:</p>
+
+    <ol>
+      <li><strong>Is the related data accessed together?</strong> If you almost always fetch the parent and the child in the same operation, embed. If you sometimes need the child alone, lean toward referencing.</li>
+      <li><strong>Does the child have an independent lifecycle?</strong> Comments on a post die with the post — embed. Users referenced by orders outlive any one order — reference.</li>
+      <li><strong>Is the cardinality bounded?</strong> A bounded array (an address book of a handful of entries) embeds cleanly. An unbounded one (every event a user has ever produced) does not, because of the 16 MB limit and rewrite cost.</li>
+    </ol>
+
+    <p>"Embed by default" is decent advice for documents that satisfy all three. "Reference when forced to" covers the rest. The trap is the middle case — a child that <em>usually</em> rides with its parent but occasionally needs to be queried independently. The right answer is often to embed <em>and</em> duplicate, paying write cost to save read cost.</p>
+  </section>
+
+  <section>
+    <h2>The six patterns worth memorising</h2>
+
+    <p>Each of these solves a problem the embed-or-reference question cannot answer alone.</p>
+
+    <h3>Attribute pattern</h3>
+
+    <p>When documents have a sprawl of optional or sparse fields — <code>specs.weight_kg</code>, <code>specs.length_mm</code>, <code>specs.power_w</code> — none of which all documents share, you cannot usefully index every one. Flip the structure: store attributes as an array of <code>{ k, v }</code> objects, and index the pair.</p>
+
+    <div class="example">
+      <p class="caption">From wide-and-sparse to indexable</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// before
+{ _id: 1, name: "drill", weight_kg: 1.4, power_w: 600 }
+{ _id: 2, name: "lamp",  height_mm: 320, lumens: 800 }
+
+// after
+{ _id: 1, name: "drill", specs: [ { k: "weight_kg", v: 1.4 }, { k: "power_w", v: 600 } ] }
+{ _id: 2, name: "lamp",  specs: [ { k: "height_mm", v: 320 }, { k: "lumens",  v: 800 } ] }
+
+db.products.createIndex({ "specs.k": 1, "specs.v": 1 });
+db.products.find({ specs: { $elemMatch: { k: "power_w", v: { $gte: 500 } } } });</code></pre>
+    </div>
+
+    <h3>Bucket pattern</h3>
+
+    <p>For high-cardinality append streams — sensor readings, log lines, chat messages — that would otherwise be a document per event. Instead, store one document per <em>bucket</em>: a fixed time window or a fixed count.</p>
+
+    <div class="example">
+      <p class="caption">An hourly bucket of sensor samples</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">{
+  sensor_id: 47,
+  hour: ISODate("2026-05-21T10:00:00Z"),
+  count: 360,
+  samples: [
+    { t: ISODate("2026-05-21T10:00:10Z"), v: 21.4 },
+    { t: ISODate("2026-05-21T10:00:20Z"), v: 21.5 },
+    // ... up to ~360 samples
+  ],
+  min: 20.9, max: 21.8, sum: 7700.2          // pre-aggregated for fast reads
+}</code></pre>
+    </div>
+
+    <p>Compared to one-doc-per-sample: 360× fewer documents, 360× fewer index entries, and aggregations become bucket-local. The <a href="storage-and-change-streams.html">time-series collection</a> type automates this for the time-only case.</p>
+
+    <h3>Computed pattern</h3>
+
+    <p>Pre-compute the answer at write time. If a dashboard always shows "total revenue per customer," storing <code>customer.revenue_total</code> and incrementing it on every order is two orders of magnitude cheaper than re-summing the orders collection every page load. The cost is consistency — you now have to keep the cache honest. Most of the time, it's worth it.</p>
+
+    <h3>Extended Reference pattern</h3>
+
+    <p>A reference, plus the few fields you always show alongside it. An order's <code>customer_id</code> with the customer's <em>name</em> and <em>email</em> stored beside it, so listing orders doesn't need a <code>$lookup</code>. Duplicate only what's read-mostly: name and email rarely change; address probably shouldn't be denormalized this way.</p>
+
+    <div class="example">
+      <p class="caption">A reference that carries its display data</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">{
+  _id: ObjectId("..."),
+  customer: {
+    id:    ObjectId("..."),
+    name:  "Ada Lovelace",
+    email: "ada@example.com"
+  },
+  items: [ /* ... */ ],
+  total: NumberDecimal("129.50")
+}</code></pre>
+    </div>
+
+    <h3>Outlier pattern</h3>
+
+    <p>The 99% case fits in one document; the 1% doesn't. A blog post averages 4 comments, but one viral post has 80 000. Embed the common case, and flag the outliers with a boolean (<code>has_overflow: true</code>) plus a reference to a paired overflow collection. Code reads cheaply for the common case and only pays the join cost where it has to.</p>
+
+    <h3>Subset pattern</h3>
+
+    <p>Keep only the working subset of an array in the parent — the last 10 comments, the top 5 reviews — and store the rest in a paired collection. The list view is fast because it lives in one document; the deep-detail view does a second query only when the user actually scrolls.</p>
+  </section>
+
+  <section>
+    <h2>Polymorphism is free</h2>
+
+    <p>BSON has no row type. Two documents in the same collection don't need the same fields. This is the lever you use to model class hierarchies cleanly:</p>
+
+    <div class="example">
+      <p class="caption">Different shapes, one collection, one query</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.notifications.insertMany([
+  { _id: 1, type: "email",  to: "a@x.com", subject: "Welcome" },
+  { _id: 2, type: "sms",    to: "+1555…",  body: "Code: 8421" },
+  { _id: 3, type: "push",   device_id: "abc", title: "Hi", badge: 3 }
+]);
+
+// the discriminator field is your friend
+db.notifications.createIndex({ type: 1, _id: 1 });
+db.notifications.find({ type: "email" });</code></pre>
+    </div>
+
+    <p>Always carry a discriminator field (here, <code>type</code>) — both for filtering and so the application can dispatch on it without sniffing field presence. Schema validation, when you add it, will check that the right fields exist for each value of the discriminator. See <a href="schema-validation.html">schema validation</a>.</p>
+  </section>
+
+  <section>
+    <h2>The working set</h2>
+
+    <p>The most underweighted constraint in modeling is RAM. WiredTiger caches recently-touched pages; if your working set — the documents and index pages your queries actually touch — fits in cache, you are operating at memory speed. If it doesn't, you're operating at disk speed, and the cliff is steep.</p>
+
+    <aside class="marginalia">
+      <span class="label">Document size affects cache density</span>
+      A 200 KB document means a 1 GB cache holds ~5 000 of them. A 4 KB document means it holds ~250 000. The Subset pattern is, in part, a working-set optimization — keep hot data small and dense.
+    </aside>
+  </section>
+
+  <section>
+    <h2>The cases where MongoDB hurts</h2>
+
+    <p>Three. They are not insurmountable, but they should inform whether MongoDB is the right tool, not just how you use it.</p>
+
+    <div class="callout warning">
+      <span class="callout-label">Many-to-many you actually query both ways</span>
+      <p>Students and courses, with queries that go in both directions. You can store a list of course IDs on each student and a list of student IDs on each course, but keeping both sides consistent costs a transaction. Some applications are happier in a relational system.</p>
+    </div>
+
+    <div class="callout warning">
+      <span class="callout-label">Cross-collection foreign keys</span>
+      <p>MongoDB will not enforce that <code>orders.customer_id</code> points to a real <code>customers._id</code>. You can layer that check in the application or in a trigger; you cannot ask the database to do it. Schema validation does not extend across collections.</p>
+    </div>
+
+    <div class="callout warning">
+      <span class="callout-label">Ad-hoc analytical joins</span>
+      <p><code>$lookup</code> exists, and it's improved a lot, but five-way joins with aggregations on top are not what MongoDB was built for. If that's your workload, the answer is usually an analytical store fed by <a href="storage-and-change-streams.html">change streams</a>, not modeling cleverness in MongoDB itself.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>A worked example: a blog</h2>
+
+    <p>To make the patterns concrete. A blog with posts, comments, authors, and tags.</p>
+
+    <div class="example">
+      <p class="caption">posts</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">{
+  _id: ObjectId("..."),
+  slug: "mongo-modeling",
+  title: "Modeling, by example",
+  body:  "...",
+  tags: ["mongodb", "modeling", "design"],     // bounded, indexable as multikey
+  author: {                                     // Extended Reference
+    id:   ObjectId("..."),
+    name: "Ada Lovelace"
+  },
+  comments_recent: [                            // Subset — last 5
+    { id: ObjectId("..."), at: ISODate("..."), by: "Bob",   body: "Nice." },
+    { id: ObjectId("..."), at: ISODate("..."), by: "Carol", body: "Agree." }
+  ],
+  comments_count: 247,                          // Computed
+  has_overflow: true                            // Outlier flag — more in comments coll.
+}</code></pre>
+    </div>
+
+    <p>Tags are embedded — bounded, accessed together, share the post's lifecycle. The author is an Extended Reference so the byline renders without a join. The five most recent comments live on the post (Subset); the rest are in a <code>comments</code> collection joined by <code>post_id</code>. The total count is denormalized (Computed) so listing pages don't aggregate.</p>
+
+    <p>None of this is the "correct" model — just a worked answer to the three rule-of-thumb questions, applied per relationship.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Schema design, in one card</h3>
+    <dl>
+      <dt>Embed when</dt>          <dd>Accessed together, dies with the parent, bounded cardinality.</dd>
+      <dt>Reference when</dt>      <dd>Independent lifecycle, queried alone, or unbounded.</dd>
+      <dt>Both when</dt>           <dd>Denormalize read-mostly fields onto a reference (Extended Reference).</dd>
+      <dt>Attribute</dt>           <dd>Sparse field zoo → array of <code>{k, v}</code> with a compound index.</dd>
+      <dt>Bucket</dt>              <dd>High-frequency append streams → one doc per time window or N entries.</dd>
+      <dt>Computed</dt>            <dd>Pre-aggregate at write time. Counters, totals, top-N.</dd>
+      <dt>Outlier</dt>             <dd>Flag the few oversized parents; overflow to a paired collection.</dd>
+      <dt>Subset</dt>              <dd>Keep the hot prefix of an array in the parent; rest in a side collection.</dd>
+      <dt>Polymorphism</dt>        <dd>Same collection, different shapes. Always carry a discriminator field.</dd>
+      <dt>Watch for</dt>           <dd>Unbounded arrays, two-way many-to-many, cross-collection FK assumptions.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/developer/products/mongodb/schema-design-anti-pattern-summary/">Schema design anti-patterns</a></li>
+      <li><a href="https://www.mongodb.com/blog/post/building-with-patterns-a-summary">Building with Patterns: a summary</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/data-modeling-introduction/">Data modeling introduction</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="documents-and-bson.html">
+      <span class="label">← Previous</span>
+      <span class="title">Documents &amp; BSON</span>
+    </a>
+    <a class="next" href="crud-and-operators.html">
+      <span class="label">Next →</span>
+      <span class="title">CRUD &amp; query operators</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

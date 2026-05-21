@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documents &amp; BSON — MongoDB Study</title>
+  <meta name="description" content="BSON types, ObjectId, Decimal128, the 16 MB limit, null vs missing, and type bracketing.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Documents &amp; BSON</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Foundations</span>
+      <h1>Documents &amp; BSON, <em>or, the shape of the thing on disk</em></h1>
+      <p class="standfirst">A MongoDB document is BSON — a binary, typed, ordered superset of JSON. The types it can hold, the rules they obey under comparison, and the gap between "the field is null" and "the field is missing" decide more queries than any index ever will.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">A <strong>document</strong> is the unit of storage. It is BSON: a length-prefixed sequence of typed fields, with a maximum size of <strong>16 MB</strong>. BSON is not just JSON — it carries types JSON cannot represent (<code>ObjectId</code>, <code>Date</code>, <code>Decimal128</code>, <code>Binary</code>), preserves field order, and disambiguates 32-bit from 64-bit integers from doubles. Every query, every index, every replication event begins as a BSON document.</p>
+  </section>
+
+  <section>
+    <h2>The BSON type table</h2>
+
+    <div class="data-table">
+      <p class="caption">Types you will actually meet</p>
+      <table class="data">
+        <thead><tr><th>Type</th><th>Alias</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Double</td><td><code>"double"</code></td><td>IEEE 754 64-bit float. Default for numeric literals in <code>mongosh</code>.</td></tr>
+          <tr><td>String</td><td><code>"string"</code></td><td>UTF-8. Length-prefixed.</td></tr>
+          <tr><td>Object</td><td><code>"object"</code></td><td>Embedded document. Field order is preserved.</td></tr>
+          <tr><td>Array</td><td><code>"array"</code></td><td>Stored as an object with numeric string keys.</td></tr>
+          <tr><td>BinData</td><td><code>"binData"</code></td><td>Opaque bytes with a subtype (generic, UUID, MD5, encrypted…).</td></tr>
+          <tr><td>ObjectId</td><td><code>"objectId"</code></td><td>12 bytes: 4-byte epoch + 5 random + 3-byte counter. Roughly time-ordered.</td></tr>
+          <tr><td>Boolean</td><td><code>"bool"</code></td><td><code>true</code> / <code>false</code>.</td></tr>
+          <tr><td>Date</td><td><code>"date"</code></td><td>Signed 64-bit ms since the Unix epoch. <em>No timezone.</em></td></tr>
+          <tr><td>Null</td><td><code>"null"</code></td><td>The field is present; its value is null.</td></tr>
+          <tr><td>RegExp</td><td><code>"regex"</code></td><td>Native regex. Indexable only as a prefix anchor.</td></tr>
+          <tr><td>Int32 / Int64</td><td><code>"int"</code> / <code>"long"</code></td><td>Use <code>NumberInt()</code> / <code>NumberLong()</code> to create explicitly.</td></tr>
+          <tr><td>Decimal128</td><td><code>"decimal"</code></td><td>128-bit IEEE 754 decimal float. Use for money. Create with <code>NumberDecimal("…")</code>.</td></tr>
+          <tr><td>Timestamp</td><td><code>"timestamp"</code></td><td>Internal — reserved for the oplog. Not what you want for "created at".</td></tr>
+          <tr><td>MinKey / MaxKey</td><td><code>"minKey"</code> / <code>"maxKey"</code></td><td>Sort below / above every other type. Useful in range bounds.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>ObjectId</h2>
+
+    <p>The default <code>_id</code>. Twelve bytes laid out as a 4-byte big-endian Unix timestamp, a 5-byte per-process random value, and a 3-byte big-endian counter. You can extract the embedded timestamp:</p>
+
+    <div class="example">
+      <p class="caption">Time-ordering and extraction</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const id = new ObjectId();
+id.getTimestamp();                      // ISODate(...)
+
+// roughly time-ordered: useful for cursor-style pagination
+db.events.find({ _id: { $gt: ObjectId.createFromTime(Date.now()/1000 - 3600) } });</code></pre>
+    </div>
+
+    <p>"Roughly" is the right word. Two <code>ObjectId</code>s generated in the same second are ordered by the counter within that second — but across processes the random component dominates, so <em>do not</em> rely on <code>_id</code> ordering for anything stronger than approximate insertion time. If you need a strict timestamp, store one explicitly as a <code>Date</code>.</p>
+  </section>
+
+  <section>
+    <h2>The numeric types — and the one that handles money</h2>
+
+    <p>Numeric literals in <code>mongosh</code> are <code>Double</code> by default. That is fine for most counts and ratios; it is <em>not</em> fine for currency, because doubles round in surprising ways.</p>
+
+    <div class="example">
+      <p class="caption">Why Decimal128 exists</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// double rounding — the classic
+db.t.insertOne({ x: 0.1 + 0.2 });
+db.t.findOne();                          // { x: 0.30000000000000004 }
+
+// decimal128: exact
+db.t.insertOne({ x: NumberDecimal("0.1").add(NumberDecimal("0.2")) });
+db.t.findOne();                          // { x: NumberDecimal("0.3") }</code></pre>
+    </div>
+
+    <aside class="marginalia">
+      <span class="label">Mixing types in arithmetic</span>
+      Aggregation expressions on mixed numeric types follow a widening rule: <code>int</code> → <code>long</code> → <code>double</code> → <code>decimal</code>. A single <code>Decimal128</code> in a <code>$sum</code> promotes the whole accumulator.
+    </aside>
+  </section>
+
+  <section>
+    <h2>Dates have no timezone</h2>
+
+    <p>A BSON <code>Date</code> is a signed count of milliseconds since the Unix epoch. UTC, always. The driver may print it in your local timezone; the bytes are UTC. Store timezones — if you need them — as a separate string field.</p>
+
+    <div class="example">
+      <p class="caption">Always insert a real Date</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.events.insertOne({ at: new Date() });          // ISODate, BSON Date — good
+db.events.insertOne({ at: Date() });              // string, not a Date — bad
+db.events.insertOne({ at: ISODate("2026-05-21T10:00:00Z") });  // explicit, best</code></pre>
+    </div>
+
+    <p>The trap: <code>Date()</code> in JavaScript (no <code>new</code>) returns a string. Inserted into MongoDB, it becomes a BSON String, and no date-range query will ever find it. <code>$type: "string"</code> on a field you think holds dates is a common audit query.</p>
+  </section>
+
+  <section>
+    <h2>Null versus missing</h2>
+
+    <p>These are not the same. <code>{ x: null }</code> has the field <code>x</code>; it just holds null. <code>{}</code> does not have the field at all. Query operators treat them differently:</p>
+
+    <div class="example">
+      <p class="caption">The three states of a field</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.insertMany([
+  { _id: 1, x: 1 },
+  { _id: 2, x: null },
+  { _id: 3 }                                  // x is absent
+]);
+
+db.t.find({ x: null });                       // matches _id 2 AND 3  (null OR missing)
+db.t.find({ x: { $eq: null } });              // same — matches both
+db.t.find({ x: { $type: "null" } });          // matches _id 2 only
+db.t.find({ x: { $exists: false } });         // matches _id 3 only
+db.t.find({ x: { $exists: true, $eq: null } });   // matches _id 2 only</code></pre>
+    </div>
+
+    <p>The everyday consequence: a <code>find({ deleted_at: null })</code> filter that you intend to mean "not deleted" will also match every document where <code>deleted_at</code> was never set. Usually that's what you want; occasionally it isn't. Be precise.</p>
+  </section>
+
+  <section>
+    <h2>Type bracketing in comparisons</h2>
+
+    <p>MongoDB sorts and compares across types using a fixed order — MinKey, Null, Numbers, String, Object, Array, BinData, ObjectId, Boolean, Date, Timestamp, Regex, MaxKey. A range query implicitly bounds itself to the type of the value you compared against:</p>
+
+    <div class="example">
+      <p class="caption">A range query only sees its own type</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.insertMany([
+  { x: 1 }, { x: 2 }, { x: "3" }, { x: "4" }
+]);
+
+db.t.find({ x: { $gt: 0 } });        // returns the numbers, not the strings
+db.t.find({ x: { $gt: "" } });       // returns the strings, not the numbers</code></pre>
+    </div>
+
+    <p>This is why a column accidentally containing both numbers and strings is so painful to query: no single range predicate hits all of them. Use <code>$expr</code> with <code>$toDouble</code> / <code>$toString</code>, or — better — fix the data.</p>
+  </section>
+
+  <section>
+    <h2>The 16 MB limit</h2>
+
+    <p>A single BSON document cannot exceed 16 MB. This is a hard limit, enforced everywhere — in the wire protocol, on disk, in replication. If you're flirting with it, you have a modeling problem, not a tuning problem.</p>
+
+    <div class="callout pitfall">
+      <span class="callout-label">The unbounded-array antipattern</span>
+      <p>An array that grows monotonically — comments on a post, events on a user, lines in a chat — is on a collision course with the 16 MB ceiling. Worse, every update rewrites the whole document, so write cost grows linearly with array length. The fix is the <strong>Bucket pattern</strong>: roll over into a new document every <em>N</em> entries (or every day, or every chunk). See <a href="schema-and-modeling.html">schema design</a>.</p>
+    </div>
+
+    <p>If you genuinely need to store something larger than 16 MB — a video, a model file — use <a href="https://www.mongodb.com/docs/manual/core/gridfs/">GridFS</a>, which chunks the binary across multiple documents in a paired collection. It is rarely the right answer; object storage usually is.</p>
+  </section>
+
+  <section>
+    <h2>Field order matters (sometimes)</h2>
+
+    <p>BSON preserves the insertion order of fields within a document. Two documents with the same fields in different orders are <em>not</em> equal under <code>$eq</code>:</p>
+
+    <div class="example">
+      <p class="caption">The whole-document equality trap</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.findOne({ addr: { city: "Paris", zip: "75001" } });
+// will NOT match a document where addr is { zip: "75001", city: "Paris" }</code></pre>
+    </div>
+
+    <p>The fix is to use dot-notation, which matches field-by-field and ignores order: <code>{ "addr.city": "Paris", "addr.zip": "75001" }</code>. Use whole-subdocument equality only when you genuinely mean "exactly this shape, in this order."</p>
+  </section>
+
+  <section>
+    <h2>$type — asking what's in the field</h2>
+
+    <p>Useful for auditing, useful in <code>$jsonSchema</code>, occasionally useful in queries:</p>
+
+    <div class="example">
+      <p class="caption">Find anything that isn't a date in a date column</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.events.countDocuments({ at: { $not: { $type: "date" } } });
+
+// also: $type takes either alias strings or numbers, and accepts an array
+db.t.find({ x: { $type: ["int", "long", "double", "decimal"] } });
+// equivalent to:
+db.t.find({ x: { $type: "number" } });</code></pre>
+    </div>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Documents &amp; BSON, in one card</h3>
+    <dl>
+      <dt>Document limit</dt>     <dd>16 MB. Hard. Modeling problem, not a tuning problem.</dd>
+      <dt>ObjectId</dt>           <dd>12 bytes, roughly time-ordered. <code>getTimestamp()</code> extracts when. Don't rely on strict order.</dd>
+      <dt>Money</dt>              <dd>Always <code>NumberDecimal("…")</code>. Never <code>Double</code>.</dd>
+      <dt>Date</dt>               <dd>UTC ms since epoch. <code>new Date()</code> creates one; bare <code>Date()</code> returns a string — wrong.</dd>
+      <dt>null vs missing</dt>    <dd><code>{ x: null }</code> matches both. Use <code>$type: "null"</code> or <code>$exists</code> to distinguish.</dd>
+      <dt>Type bracketing</dt>    <dd>Range queries see only their own type. Mixed-type columns are pain.</dd>
+      <dt>Field order</dt>        <dd>Preserved. Whole-subdoc <code>$eq</code> is order-sensitive — prefer dot-notation.</dd>
+      <dt>$type</dt>              <dd>String alias, number, or array. <code>"number"</code> is shorthand for all numeric types.</dd>
+      <dt>Timestamp</dt>          <dd>Internal type for the oplog. Not for application timestamps — use <code>Date</code>.</dd>
+      <dt>GridFS</dt>             <dd>For &gt;16 MB binaries. Object storage is almost always better.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/bson-types/">BSON Types</a></li>
+      <li><a href="https://bsonspec.org/">The BSON specification</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/method/ObjectId/">ObjectId</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/query/type/"><code>$type</code></a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="index.html">
+      <span class="label">← Contents</span>
+      <span class="title">All chapters</span>
+    </a>
+    <a class="next" href="schema-and-modeling.html">
+      <span class="label">Next →</span>
+      <span class="title">Schema design &amp; modeling</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

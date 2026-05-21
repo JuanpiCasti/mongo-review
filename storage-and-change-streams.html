@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Storage &amp; change streams — MongoDB Study</title>
+  <meta name="description" content="WiredTiger snapshots and cache, change streams with resume tokens, and time-series collections.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Storage &amp; streams</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Operations</span>
+      <h1>Storage, change streams &amp; time-series, <em>the layer below the API</em></h1>
+      <p class="standfirst">WiredTiger is what's actually writing to disk. Change streams are the same oplog the secondaries read, repackaged for application use. Time-series collections automate the Bucket pattern. Three things, one chapter, because they all live below the query language.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">By the time a query reaches an index, half of MongoDB's behaviour has already happened. The storage engine — <strong>WiredTiger</strong> — decides what's in cache, when pages flush, how snapshots are taken. The oplog, which we met in <a href="replica-sets-and-oplog.html">replica sets</a>, is also the source of <strong>change streams</strong>: a way for applications to subscribe to data changes. And the <strong>time-series collection</strong> type uses the same storage engine more cleverly for high-volume append workloads.</p>
+  </section>
+
+  <section>
+    <h2>WiredTiger: what's actually on disk</h2>
+
+    <p>WiredTiger has been the default since 3.2. It's a B-tree storage engine with document-level locking, MVCC snapshots, and built-in compression (snappy by default, zstd as an option). One file per collection, one file per index, plus shared journal and metadata files.</p>
+
+    <div class="data-table">
+      <p class="caption">The pieces</p>
+      <table class="data">
+        <thead><tr><th>Piece</th><th>Role</th></tr></thead>
+        <tbody>
+          <tr><td>Cache</td><td>In-memory copy of recently-touched pages. Defaults to 50% of RAM minus 1 GB.</td></tr>
+          <tr><td>Checkpoint</td><td>A consistent on-disk snapshot of every collection. Taken every 60 seconds by default.</td></tr>
+          <tr><td>Journal</td><td>A write-ahead log of operations since the last checkpoint. Replayed on restart for crash recovery.</td></tr>
+          <tr><td>Snapshots</td><td>Per-transaction view of the database as of a point in time. Underlies <code>readConcern: "snapshot"</code> and transactions.</td></tr>
+          <tr><td>Compression</td><td>Block-level snappy/zstd; prefix-compression for indexes.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>The cache and the working set</h2>
+
+    <p>The cache is the single most important resource on a MongoDB server. If the documents and index pages your queries actually touch — the <em>working set</em> — fit in cache, the database operates at memory speed. If they don't, every miss is a disk read, and latency degrades nonlinearly.</p>
+
+    <div class="example">
+      <p class="caption">Reading the cache state</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const wt = db.serverStatus().wiredTiger.cache;
+print("bytes in cache:",         wt["bytes currently in the cache"]);
+print("max cache size:",         wt["maximum bytes configured"]);
+print("dirty bytes:",            wt["tracked dirty bytes in the cache"]);
+print("evicted pages (since start):", wt["pages evicted by application threads"]);</code></pre>
+    </div>
+
+    <p>The metrics worth watching as deltas: <em>pages evicted by application threads</em> (rising means cache pressure forcing application threads to do eviction work themselves — slows everything down) and <em>tracked dirty bytes</em> approaching the dirty target (default 5% of cache; beyond that, checkpoints have to flush aggressively).</p>
+
+    <aside class="marginalia">
+      <span class="label">Cache sizing</span>
+      The default 50%-of-RAM-minus-1-GB is a starting point. On a dedicated database server with plenty of memory, raising it to 60-70% is often worth it. On a shared machine, leave headroom for the OS page cache, which still helps with read-ahead and journal I/O.
+    </aside>
+  </section>
+
+  <section>
+    <h2>Checkpoints, journal, and crash recovery</h2>
+
+    <p>Every 60 seconds, WiredTiger writes a checkpoint — a consistent snapshot of every collection to disk. Between checkpoints, the journal records every change. On crash recovery, the engine loads the last good checkpoint and replays the journal forward.</p>
+
+    <p>That means data loss after a crash is bounded by the journal flush interval — 100 ms by default. <code>writeConcern: { j: true }</code> ensures a specific write is journaled before acknowledgement, narrowing that window to zero for that write.</p>
+
+    <div class="callout note">
+      <span class="callout-label">Checkpoints are not backups</span>
+      <p>A checkpoint is internal to WiredTiger — overwritten by the next one. It's what crash recovery uses; it isn't what point-in-time recovery uses. PITR comes from oplog tailing on top of snapshots. See <a href="replica-sets-and-oplog.html">replica sets &amp; the oplog</a>.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Compression</h2>
+
+    <p>Collections compress with snappy by default — fast, modest ratio (~50-70% of raw size). Indexes use prefix compression, which is highly effective for keys that share a leading component (string IDs, timestamps).</p>
+
+    <div class="example">
+      <p class="caption">Picking a different compressor</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.createCollection("events", {
+  storageEngine: { wiredTiger: { configString: "block_compressor=zstd" } }
+});</code></pre>
+    </div>
+
+    <p>zstd is denser (~30-50% of raw) at a CPU cost. For cold or archival data where disk dominates the bill, zstd is often the right pick. For latency-critical hot collections, stay on snappy.</p>
+  </section>
+
+  <section>
+    <h2>Change streams</h2>
+
+    <p>A <em>change stream</em> lets an application subscribe to a real-time feed of data changes — inserts, updates, deletes, replaces — on a collection, a database, or the whole deployment. It's the same oplog secondaries replay, surfaced as an aggregation cursor that you can apply pipeline stages to.</p>
+
+    <div class="example">
+      <p class="caption">Watching a collection</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const stream = db.orders.watch([
+  { $match: { operationType: { $in: ["insert", "update"] } } },
+  { $project: { _id: 1, operationType: 1, documentKey: 1, updateDescription: 1 } }
+]);
+
+while (!stream.isClosed()) {
+  if (stream.hasNext()) {
+    const change = stream.next();
+    print(change.operationType, JSON.stringify(change.documentKey));
+  }
+}</code></pre>
+    </div>
+
+    <p>Every change document includes a <strong>resume token</strong> (<code>_id</code> on the change event). Save it; if the consumer restarts, pass it as <code>resumeAfter</code> to pick up where you left off — exactly-once, in order. The only constraint is the <a href="replica-sets-and-oplog.html">oplog window</a>: a resume token older than the window can no longer be resumed, and the consumer has to fall back to a snapshot + restart.</p>
+
+    <div class="example">
+      <p class="caption">Resuming after a restart</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const stream = db.orders.watch([], { resumeAfter: savedToken });</code></pre>
+    </div>
+
+    <p>Common uses: cache invalidation, search-index synchronization (push changes into Elasticsearch / OpenSearch / Meilisearch), webhooks, materialized-view rebuilds, cross-cluster replication.</p>
+  </section>
+
+  <section>
+    <h2>Scoping the watch</h2>
+
+    <div class="data-table">
+      <p class="caption">Three scopes</p>
+      <table class="data">
+        <thead><tr><th>Watch on</th><th>Sees</th></tr></thead>
+        <tbody>
+          <tr><td><code>db.coll.watch()</code></td><td>Changes to one collection.</td></tr>
+          <tr><td><code>db.watch()</code></td><td>Changes across every collection in the database.</td></tr>
+          <tr><td><code>Mongo().watch()</code></td><td>Changes across the entire deployment (every database, every collection).</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Broader scopes cost more on the server — every change goes through the change-stream pipeline. Watch the narrowest scope that meets the need.</p>
+  </section>
+
+  <section>
+    <h2>Pre- and post-images</h2>
+
+    <p>By default, an <code>update</code> change event reports only the <em>diff</em> (which fields changed, to what). If you need the full pre-update or post-update document — say, to compute a delta or push a complete record to a search engine — enable change-stream pre- and post-images on the collection.</p>
+
+    <div class="example">
+      <p class="caption">Full-document views</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// turn on pre/post-image retention
+db.runCommand({
+  collMod: "orders",
+  changeStreamPreAndPostImages: { enabled: true }
+});
+
+// ask for them on the watch
+const stream = db.orders.watch([], {
+  fullDocument:          "updateLookup",            // post-image
+  fullDocumentBeforeChange: "required"              // pre-image
+});</code></pre>
+    </div>
+
+    <p>Pre/post-image retention costs storage — each one is roughly a document copy held for the configured retention. Don't enable it on collections you don't actually watch.</p>
+  </section>
+
+  <section>
+    <h2>Time-series collections</h2>
+
+    <p>Since 5.0. A collection type optimized for high-frequency append workloads with a time component. Internally, MongoDB buckets points into compressed documents grouped by time window and a <em>meta</em> field — exactly the <a href="schema-and-modeling.html">Bucket pattern</a>, automated.</p>
+
+    <div class="example">
+      <p class="caption">Creating a time-series collection</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.createCollection("readings", {
+  timeseries: {
+    timeField:   "ts",                        // required
+    metaField:   "sensor_id",                 // optional but recommended
+    granularity: "seconds"                    // "seconds" | "minutes" | "hours"
+  },
+  expireAfterSeconds: 60 * 60 * 24 * 30       // optional TTL — auto-prune
+});
+
+db.readings.insertMany([
+  { ts: new Date(), sensor_id: 47, temp: 21.4 },
+  { ts: new Date(), sensor_id: 47, temp: 21.5 }
+]);</code></pre>
+    </div>
+
+    <p>The API is identical to a normal collection — inserts, finds, aggregations all work. What's different is what the engine does underneath: it groups inserts with the same <code>metaField</code> in the same time window into one physical bucket document, with columnar compression of the time and value fields.</p>
+
+    <div class="data-table">
+      <p class="caption">Time-series vs regular collections</p>
+      <table class="data">
+        <thead><tr><th></th><th>Time-series</th><th>Regular collection</th></tr></thead>
+        <tbody>
+          <tr><td>Storage per point</td><td>~10× smaller for typical workloads.</td><td>One document per point.</td></tr>
+          <tr><td>Insert throughput</td><td>Much higher (batched into buckets).</td><td>One write per point.</td></tr>
+          <tr><td>Update / delete</td><td>Restricted; updates land in buckets.</td><td>Full support.</td></tr>
+          <tr><td>Joins</td><td>Yes — collection appears normal to <code>$lookup</code>.</td><td>Yes.</td></tr>
+          <tr><td>Granularity</td><td>Fixed at creation. Picking wrong is a re-create.</td><td>N/A.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Use them for sensor streams, metrics, logs, event series. Don't use them where you need to update individual records, or where the workload is read-mostly random access.</p>
+  </section>
+
+  <section>
+    <h2>Putting it together</h2>
+
+    <p>The three things in this chapter pair naturally. A time-series collection is dense storage with implicit bucketing; a change stream on that collection feeds a downstream search index or rollup job; WiredTiger's cache settings decide whether the active time window stays hot in memory. Most production data pipelines have all three in the picture.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Storage, change streams &amp; time-series, in one card</h3>
+    <dl>
+      <dt>WiredTiger</dt>          <dd>Default since 3.2. Doc-level locking, MVCC, snappy compression.</dd>
+      <dt>Cache</dt>               <dd>50% of RAM - 1 GB default. The working-set fits-in-cache question.</dd>
+      <dt>Checkpoint</dt>          <dd>Every 60 s. The journal fills the gap. Not a backup.</dd>
+      <dt>Compression</dt>         <dd>snappy default (fast); zstd for archival.</dd>
+      <dt>Change stream</dt>       <dd><code>watch()</code> on collection / database / deployment. Resume tokens for exactly-once.</dd>
+      <dt>Resume window</dt>       <dd>Bounded by the oplog window. Older tokens unresumable.</dd>
+      <dt>Pre/post images</dt>     <dd>Off by default. Enable per collection; costs storage.</dd>
+      <dt>Time-series</dt>         <dd><code>timeField</code> + <code>metaField</code> + <code>granularity</code>. Internally bucketed and compressed.</dd>
+      <dt>Granularity</dt>         <dd>Pick to match insertion rate per <code>metaField</code>. Not changeable.</dd>
+      <dt>TTL on time-series</dt> <dd><code>expireAfterSeconds</code> on the collection — automatic retention pruning.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/core/wiredtiger/">WiredTiger</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/changeStreams/">Change streams</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/timeseries-collections/">Time-series collections</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/journaling/">Journaling</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="sharding.html">
+      <span class="label">← Previous</span>
+      <span class="title">Sharding</span>
+    </a>
+    <a class="next" href="index.html">
+      <span class="label">Contents →</span>
+      <span class="title">All chapters</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

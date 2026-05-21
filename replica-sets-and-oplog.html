@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Replica sets &amp; the oplog — MongoDB Study</title>
+  <meta name="description" content="Primary/secondary/arbiter, elections, the oplog as an idempotent log, sizing, rollback files.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Replica sets &amp; oplog</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Operations</span>
+      <h1>Replica sets &amp; the oplog, <em>the durability machinery</em></h1>
+      <p class="standfirst">A primary, two or more secondaries, a consensus protocol that chooses among them, and a per-node log of every change. The oplog is what makes replication, point-in-time recovery, and change streams all the same mechanism wearing different hats.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">A <strong>replica set</strong> is a group of <code>mongod</code> processes that hold copies of the same data. One — the <em>primary</em> — accepts writes; the rest — <em>secondaries</em> — apply those writes from a log called the <strong>oplog</strong>. When the primary disappears, the secondaries hold an election and one of them becomes the new primary. This is the building block of every production MongoDB deployment — there is no "single server" mode in real life.</p>
+  </section>
+
+  <section>
+    <h2>The member roles</h2>
+
+    <div class="data-table">
+      <p class="caption">Replica-set members</p>
+      <table class="data">
+        <thead><tr><th>Role</th><th>Holds data?</th><th>Votes?</th><th>Use for</th></tr></thead>
+        <tbody>
+          <tr><td>Primary</td><td>Yes.</td><td>Yes.</td><td>The current write target. Exactly one at a time.</td></tr>
+          <tr><td>Secondary</td><td>Yes.</td><td>Yes.</td><td>Replicates from the primary. Eligible to become primary.</td></tr>
+          <tr><td>Hidden secondary</td><td>Yes.</td><td>Yes.</td><td>Drivers don't see it — won't be used for reads. Backups, reporting.</td></tr>
+          <tr><td>Delayed secondary</td><td>Yes (lagged).</td><td>Yes.</td><td>Lags primary by a configured amount — protects against "oops" deletes.</td></tr>
+          <tr><td>Priority 0</td><td>Yes.</td><td>Yes.</td><td>Cannot become primary. Useful for geo-distant or weak members.</td></tr>
+          <tr><td>Arbiter</td><td><strong>No.</strong></td><td>Yes.</td><td>Tie-breaker in a small set. Holds no data, applies no writes.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Most deployments are <em>three-member sets</em> — one primary, two secondaries — which tolerates losing any one member without losing availability. Five-member sets tolerate losing two. Sets with arbiters (PSA = primary/secondary/arbiter) save the cost of a third data-bearing member but at the cost of a real durability trade-off: with only two copies of the data, <code>w: "majority"</code> requires both, which means losing either ends the ability to acknowledge majority writes. Avoid arbiters in any deployment where durability matters.</p>
+  </section>
+
+  <section>
+    <h2>Elections</h2>
+
+    <p>MongoDB uses a Raft-like protocol (PV1). When a secondary stops hearing from the primary for longer than <code>electionTimeoutMillis</code> (default 10 s), it calls an election: nominates itself, asks every voting member, and becomes primary if a majority votes yes. The total election + failover window is typically 10–30 seconds.</p>
+
+    <p>The election rules in one paragraph: a member can only vote yes for a candidate whose oplog is at least as fresh as its own; a candidate can only win with strict majority; a candidate that wins immediately applies a "stepup" no-op to the oplog to establish its term. Priority breaks ties — a higher-priority secondary will preempt a lower-priority one even if the lower one became primary first, by triggering a fresh election.</p>
+
+    <div class="example">
+      <p class="caption">Inspecting set health</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">rs.status();              // state of every member
+rs.config();              // configuration (priorities, hidden, votes, tags)
+rs.printSecondaryReplicationInfo();   // how stale each secondary is</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The oplog</h2>
+
+    <p>A capped collection in the <code>local</code> database: <code>local.oplog.rs</code>. Every operation that changes data on the primary is recorded as a document in this collection, then read by secondaries (and change-stream consumers) over the network and replayed.</p>
+
+    <div class="example">
+      <p class="caption">An oplog entry</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.getSiblingDB("local").oplog.rs.find().sort({ ts: -1 }).limit(1);
+// {
+//   ts: Timestamp(1716285600, 5),     // operation timestamp + ordinal
+//   t:  17,                            // term
+//   op: "u",                           // "i" insert, "u" update, "d" delete, "c" command
+//   ns: "shop.orders",                 // namespace
+//   o2: { _id: ObjectId("...") },      // the targeted document key
+//   o:  { $v: 2, diff: { u: { status: "paid" } } }   // the change
+// }</code></pre>
+    </div>
+
+    <p>Two critical properties of the oplog:</p>
+
+    <ul>
+      <li><strong>Idempotent.</strong> Every entry can be replayed any number of times without changing the result. An <code>updateOne</code> that incremented a counter is recorded as a <em>set to the new value</em>, not "increment by 1," precisely so replay is safe. This is what lets a secondary catch up from any point.</li>
+      <li><strong>Ordered.</strong> Each entry has a <code>ts</code> timestamp; secondaries apply entries strictly in order. Within a session, MongoDB also enforces causal order across operations.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>The oplog window</h2>
+
+    <p>The oplog is capped — a fixed-size ring buffer. The <em>oplog window</em> is the wall-clock duration between the oldest and newest entry in the buffer. It is the most important operational metric you don't have on a default dashboard:</p>
+
+    <div class="example">
+      <p class="caption">Checking the window</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">rs.printReplicationInfo();
+// configured oplog size:   51200MB
+// log length start to end: 287422secs (79.84hrs)
+// oplog first event time:  ...
+// oplog last event time:   ...
+// now:                     ...</code></pre>
+    </div>
+
+    <p>If a secondary falls behind by more than the window, it can't catch up — its position in the log is gone, and it has to do a full <em>initial sync</em> (copy the data from scratch). The same is true of a change-stream consumer: a resume token older than the window can no longer be resumed.</p>
+
+    <p>Rule of thumb: size the oplog so the window is at least 24 hours of normal traffic, ideally 72. The default sizing (5% of disk) is usually fine for steady workloads; it isn't for bursty ones.</p>
+
+    <div class="example">
+      <p class="caption">Resizing the oplog (online)</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.adminCommand({ replSetResizeOplog: 1, size: 51200 });   // 50 GB</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Initial sync vs. file copy</h2>
+
+    <p>A new or far-behind member catches up via <em>initial sync</em>: clone every collection from a source member, then apply the oplog from the moment the clone started. Initial sync is robust but slow — it can take hours to days on multi-terabyte sets.</p>
+
+    <p>The faster alternative, when the source and target can share storage, is <em>file copy-based initial sync</em> (4.4+): copy the WiredTiger data files directly, then resume replication. Restricted to members in the same set and same MongoDB version, but an order of magnitude faster for large datasets.</p>
+  </section>
+
+  <section>
+    <h2>Rollback</h2>
+
+    <p>When a primary goes down with writes that hadn't replicated to a majority, those writes are <em>rolled back</em> on the old primary when it rejoins the set. The conflicting documents are written to per-collection BSON files in <code>rollback/</code> on the demoted node — for forensic recovery if you need them.</p>
+
+    <div class="callout pitfall">
+      <span class="callout-label">w:1 is where rollback bites</span>
+      <p>Writes acknowledged at <code>w: 1</code> can be rolled back. The application thinks the write succeeded; the database thinks it never happened. Use <code>w: "majority"</code> as the default — see <a href="read-write-concerns.html">read &amp; write concerns</a>. The rollback files exist for the cases where you didn't.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Read preference and the freshness/availability trade</h2>
+
+    <p>By default, drivers route every read to the primary. You can route reads to secondaries — at the cost of staleness up to the replication lag.</p>
+
+    <p>The interesting cases are <em>read-during-failover</em> (use <code>primaryPreferred</code>) and <em>geo-routing</em> (use <code>nearest</code> with tag sets). See <a href="read-write-concerns.html">read preference</a> for the full matrix.</p>
+  </section>
+
+  <section>
+    <h2>Tags and zones</h2>
+
+    <p>Each member can be tagged with arbitrary key/value pairs (region, role, datacenter). Tags drive two things: <em>tagged read preferences</em> (route reads to <code>{ region: "eu-west" }</code>) and <em>tagged write concerns</em> (acknowledge only when both EU members and one US member confirmed).</p>
+
+    <div class="example">
+      <p class="caption">A geo-tagged read</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({})
+  .readPref("secondaryPreferred", [ { region: "eu-west" }, { region: "us-east" } ]);
+// try eu-west first; fall back to us-east if no member is available</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Backups</h2>
+
+    <p>Three viable strategies, in increasing order of operational maturity:</p>
+
+    <ul>
+      <li><code>mongodump</code> / <code>mongorestore</code> — logical backup. Easy, slow, no point-in-time recovery.</li>
+      <li>Filesystem snapshot of a stopped or hidden secondary — physical backup. Fast, requires filesystem snapshots (ZFS, LVM, EBS).</li>
+      <li>Continuous oplog tailing → object storage, combined with periodic snapshots — true point-in-time recovery. This is what Atlas does; on self-hosted, it's a real engineering project.</li>
+    </ul>
+
+    <p>Whichever strategy, the test is restore: a backup you haven't restored from is a hope, not a backup.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Replica sets &amp; the oplog, in one card</h3>
+    <dl>
+      <dt>3-member set</dt>        <dd>Standard. Tolerates losing one node. Use 5 to tolerate two.</dd>
+      <dt>Avoid arbiters</dt>      <dd>PSA sets break <code>w: "majority"</code> durability if either data node fails.</dd>
+      <dt>Elections</dt>           <dd>Raft-like (PV1). 10 s default election timeout; ~10-30 s total failover.</dd>
+      <dt>Oplog</dt>               <dd><code>local.oplog.rs</code>, capped, idempotent, ordered.</dd>
+      <dt>Oplog window</dt>        <dd>Wall-clock duration in the ring. Target ≥ 24-72h. Watch this metric.</dd>
+      <dt>Initial sync</dt>        <dd>Full clone + catch-up. Slow on big sets — use file-copy variant (4.4+) when possible.</dd>
+      <dt>Rollback</dt>            <dd><code>w: 1</code> writes can be rolled back. <code>rollback/</code> directory holds the evidence.</dd>
+      <dt>Read pref</dt>           <dd>Routes per read. Tags drive geo and reporting separation.</dd>
+      <dt>Inspect</dt>             <dd><code>rs.status()</code>, <code>rs.printReplicationInfo()</code>, <code>rs.printSecondaryReplicationInfo()</code>.</dd>
+      <dt>Backups</dt>             <dd>Logical, snapshot, or PITR. Test the restore — that's the actual backup.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/replication/">Replication</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/replica-set-elections/">Replica-set elections</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/replica-set-oplog/">The oplog</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/tutorial/change-oplog-size/">Changing oplog size</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="schema-validation.html">
+      <span class="label">← Previous</span>
+      <span class="title">Schema validation</span>
+    </a>
+    <a class="next" href="sharding.html">
+      <span class="label">Next →</span>
+      <span class="title">Sharding</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

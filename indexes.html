@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Index types — MongoDB Study</title>
+  <meta name="description" content="Single, compound, multikey, text, 2dsphere, hashed, wildcard, partial, sparse, unique, TTL, collation, clustered.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Index types</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Indexes</span>
+      <h1>Index types, <em>or, every shortcut MongoDB knows</em></h1>
+      <p class="standfirst">Eleven index variants and one truth: the right index for the query you're trying to make fast is rarely the one the application code already assumes is there.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">An <strong>index</strong> in MongoDB is a B-tree over a key derived from a document. Every index supports the same primitive operations — equality probe, range scan, ordered traversal. What changes between index types is <em>what derives the key</em>: a single field, multiple fields, every element of an array, a tokenized string, a geohashed location, a hash of the value, every leaf of a sub-document.</p>
+  </section>
+
+  <section>
+    <h2>The full catalogue</h2>
+
+    <div class="data-table">
+      <p class="caption">Every index type, and what it's for</p>
+      <table class="data">
+        <thead><tr><th>Type</th><th>Use for</th><th>Avoid for</th></tr></thead>
+        <tbody>
+          <tr><td>Single-field</td><td>Default. Equality, range, sort on one field.</td><td>Nothing — it's the baseline.</td></tr>
+          <tr><td>Compound</td><td>Queries that filter on multiple fields, or filter-then-sort. See <a href="compound-indexes-esr.html">ESR</a>.</td><td>Indexing every field individually instead.</td></tr>
+          <tr><td>Multikey</td><td>Fields that hold arrays. Created automatically.</td><td>Compound indexes with two array fields — not allowed.</td></tr>
+          <tr><td>Text</td><td>Natural-language match. See <a href="geo-and-text-search.html">text search</a>.</td><td>Substring / fuzzy / faceted — outgrow to a search engine.</td></tr>
+          <tr><td>2dsphere</td><td>GeoJSON points, polygons, proximity.</td><td>Planar coordinates (use legacy <code>2d</code>, or — preferably — don't).</td></tr>
+          <tr><td>Hashed</td><td>Sharding by even-distribution; equality lookup.</td><td>Range queries — hash destroys ordering.</td></tr>
+          <tr><td>Wildcard</td><td>Schema-agnostic search across unknown fields.</td><td>Performance-critical paths; specific known fields.</td></tr>
+          <tr><td>Partial</td><td>Index only matching rows. Skewed data.</td><td>Queries that don't include the partial predicate.</td></tr>
+          <tr><td>Sparse</td><td>Index only documents that have the field.</td><td>Most modern needs (partial is more general).</td></tr>
+          <tr><td>Unique</td><td>Enforce uniqueness. The constraint primitive.</td><td>Sharded collections without the shard key as prefix.</td></tr>
+          <tr><td>TTL</td><td>Automatic deletion N seconds after a date field.</td><td>Bounded-latency cleanup — runs ~once a minute.</td></tr>
+          <tr><td>Collation</td><td>Case-insensitive / locale-aware string ordering.</td><td>When the query's collation differs from the index's.</td></tr>
+          <tr><td>Clustered</td><td>Storage ordered by a key (collection-level, 5.3+).</td><td>Existing collections — can only be set at creation.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Single-field and compound</h2>
+
+    <p>The two you'll create most. A single-field index serves equality, range, and sort on one field. A compound index serves filter-and-sort patterns where the columns are used in a specific order — the <em>ESR rule</em>: Equality, Sort, Range, in that sequence (see the <a href="compound-indexes-esr.html">next chapter</a>).</p>
+
+    <div class="example">
+      <p class="caption">Two indexes for two access patterns</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.createIndex({ customer_id: 1 });
+db.orders.createIndex({ customer_id: 1, placed_at: -1 });
+
+// the compound serves both of these:
+db.orders.find({ customer_id: 1 });
+db.orders.find({ customer_id: 1 }).sort({ placed_at: -1 }).limit(20);
+
+// it does NOT serve this — placed_at alone needs its own index:
+db.orders.find({ placed_at: { $gte: ISODate("...") } });</code></pre>
+    </div>
+
+    <p>A compound index on <code>(a, b, c)</code> is usable for queries that filter <code>a</code>, or <code>a</code> and <code>b</code>, or all three — but not for queries that filter only <code>b</code>. The tree is sorted by <code>a</code> first; there's no efficient way to skip the <code>a</code> dimension.</p>
+  </section>
+
+  <section>
+    <h2>Multikey indexes</h2>
+
+    <p>When the indexed field holds an array, MongoDB creates a separate index entry for <em>each element</em>. The index is then "multikey." This happens automatically — there's no separate command — but it has consequences.</p>
+
+    <div class="example">
+      <p class="caption">Multikey index on tags</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.posts.createIndex({ tags: 1 });
+
+db.posts.insertOne({ _id: 1, tags: ["mongo", "indexing", "performance"] });
+// creates three index entries pointing at _id: 1
+
+db.posts.find({ tags: "mongo" });        // index probe — fast
+db.posts.find({ tags: { $all: ["mongo", "indexing"] } });   // also indexed</code></pre>
+    </div>
+
+    <div class="callout pitfall">
+      <span class="callout-label">Two array fields, one compound</span>
+      <p>A compound index cannot include more than one field that may be an array. <code>db.t.createIndex({ tags: 1, scores: 1 })</code> works only as long as no document has arrays in both. The first time it does, the write fails with "cannot index parallel arrays."</p>
+    </div>
+
+    <p>Multikey indexes also bloat: every array element becomes an index entry, so a 100-element array means 100 entries per document. Multikey is essential for arrays — but if you find yourself indexing a sprawling array of objects, look at the <a href="schema-and-modeling.html">Attribute pattern</a> first.</p>
+  </section>
+
+  <section>
+    <h2>Hashed indexes</h2>
+
+    <p>A hashed index stores the hash of the field rather than the value. It's flat — every value maps to a uniform bucket — so it spreads data evenly. That's exactly what you want for a shard key on a monotonically-increasing field like <code>_id</code> with ObjectIds, where a ranged shard key would pile every new write on the last shard.</p>
+
+    <div class="example">
+      <p class="caption">Hashed for sharding; ranged for queries</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.events.createIndex({ user_id: "hashed" });
+
+// equality probes work
+db.events.find({ user_id: 42 });
+
+// range queries do NOT — hashing destroys ordering
+db.events.find({ user_id: { $gte: 100, $lt: 200 } });    // collection scan</code></pre>
+    </div>
+
+    <p>Hashed indexes are almost always paired with their use case: as a shard key. As a non-shard index, they're rarely the right choice.</p>
+  </section>
+
+  <section>
+    <h2>Partial and sparse indexes</h2>
+
+    <p><strong>Sparse</strong> indexes skip documents where the indexed field is missing. <strong>Partial</strong> indexes are the modern, more general form — they accept any filter expression.</p>
+
+    <div class="example">
+      <p class="caption">Skewed data, smaller index</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// only index open orders (the 5% you query)
+db.orders.createIndex(
+  { placed_at: -1 },
+  { partialFilterExpression: { status: "open" } }
+);
+
+// the planner uses this for queries whose filter implies status == "open"
+db.orders.find({ status: "open" }).sort({ placed_at: -1 }).limit(50);
+
+// conditional uniqueness — the classic partial-unique combo
+db.users.createIndex(
+  { email: 1 },
+  { unique: true, partialFilterExpression: { deleted_at: null } }
+);
+// two soft-deleted users can share an email; two live users cannot.</code></pre>
+    </div>
+
+    <p>Partial indexes are smaller, cheaper to maintain, and frequently faster than the full-table equivalent. Use them aggressively when the working query is over a minority of the data.</p>
+  </section>
+
+  <section>
+    <h2>Wildcard indexes</h2>
+
+    <p>The "schema-agnostic" index. <code>{ "$**": 1 }</code> indexes every field of every document — or restrict it to a sub-tree like <code>{ "metadata.$**": 1 }</code>. Useful when you cannot predict which fields users will query (catalog tools, observability stores).</p>
+
+    <div class="example">
+      <p class="caption">Index a metadata sub-tree</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.events.createIndex({ "metadata.$**": 1 });
+
+// any predicate on any field under metadata can use the index
+db.events.find({ "metadata.region": "eu-west-1" });
+db.events.find({ "metadata.user_id": 42 });
+db.events.find({ "metadata.feature_flags.dark_mode": true });</code></pre>
+    </div>
+
+    <p>Wildcards are powerful and expensive: they grow with the cardinality of every sub-field. They serve only one predicate at a time — they cannot replace a compound index for filter-and-sort. Reach for them when the alternative is "indexes for every field anyone might query."</p>
+  </section>
+
+  <section>
+    <h2>Unique indexes</h2>
+
+    <p>The only constraint MongoDB enforces inside the database. A unique index rejects any insert or update that would create a duplicate key.</p>
+
+    <div class="example">
+      <p class="caption">Uniqueness, including compound</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.createIndex({ email: 1 }, { unique: true });
+
+// compound unique — the pair must be unique, individual columns need not be
+db.memberships.createIndex({ user_id: 1, team_id: 1 }, { unique: true });</code></pre>
+    </div>
+
+    <div class="callout pitfall">
+      <span class="callout-label">Unique on sharded collections</span>
+      <p>A unique index on a sharded collection <em>must</em> include the shard key as a prefix — otherwise enforcement would require a cluster-wide check on every write. The exception is the unique <code>_id</code> within a single shard, which is enforced locally and not globally. This is a real constraint on schema design: pick a shard key that lets your real uniqueness rules be expressed.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>TTL indexes</h2>
+
+    <p>A TTL ("time to live") index deletes documents <code>expireAfterSeconds</code> after the value of an indexed <code>Date</code> field. Common uses: sessions, password-reset tokens, transient caches, audit logs with retention policies.</p>
+
+    <div class="example">
+      <p class="caption">Sessions that auto-expire</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.sessions.createIndex(
+  { created_at: 1 },
+  { expireAfterSeconds: 60 * 60 * 24 }       // delete after 24 hours
+);
+
+db.sessions.insertOne({ _id: "abc", user_id: 7, created_at: new Date() });
+// gone roughly 24h later — within ~60s of its target time</code></pre>
+    </div>
+
+    <p>The TTL monitor runs once a minute. Deletion is best-effort and lagging — do not rely on TTL for security-critical expiry. The indexed field must be a BSON <code>Date</code> (or an array of dates, in which case the earliest controls). <code>expireAfterSeconds: 0</code> means "delete as soon as the date is in the past" — useful for time-based revocation lists.</p>
+  </section>
+
+  <section>
+    <h2>Collation — case-insensitive matching</h2>
+
+    <p>By default, string comparisons are byte-by-byte. <em>Collation</em> attaches locale-aware comparison rules to an index or query — case-insensitive, accent-insensitive, locale-correct ordering.</p>
+
+    <div class="example">
+      <p class="caption">Case-insensitive index and query</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.createIndex(
+  { name: 1 },
+  { collation: { locale: "en", strength: 2 } }            // 2 = case-insensitive
+);
+
+// the query has to specify the same collation to use the index
+db.users.find({ name: "ada" }).collation({ locale: "en", strength: 2 });</code></pre>
+    </div>
+
+    <p>The hidden trap: a query without a collation clause won't use a collation index, even if the literal happens to match exactly. Most drivers let you set a collection-wide default — do that, and you stop having to repeat the collation on every call.</p>
+  </section>
+
+  <section>
+    <h2>Clustered collections</h2>
+
+    <p>Since 5.3. A <em>clustered collection</em> stores documents on disk in the order of the clustered key — like a primary index, except the index <em>is</em> the storage. Range scans on the clustered key are sequential reads; the regular B-tree-plus-heap indirection disappears.</p>
+
+    <div class="example">
+      <p class="caption">Clustered by created_at for time-ordered workloads</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.createCollection("events", {
+  clusteredIndex: { key: { _id: 1 }, unique: true }
+});</code></pre>
+    </div>
+
+    <p>Restrictions: only on creation, the clustered key must be unique (typically <code>_id</code>), and secondary indexes are slightly heavier because they store the clustered key as the row pointer. The win is biggest for append-only time-series workloads where most queries are recent-range scans.</p>
+  </section>
+
+  <section>
+    <h2>Index build modes</h2>
+
+    <p>From 4.2 onward, all index builds are <em>hybrid</em>: the build doesn't block writes against the collection. There's no separate <code>CONCURRENTLY</code> option as in Postgres — the default behaviour <em>is</em> non-blocking. Builds happen in the background; the index becomes usable when the build finishes.</p>
+
+    <div class="example">
+      <p class="caption">Status and management</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.getIndexes();                            // list
+db.orders.dropIndex("idx_customer");               // drop
+db.currentOp({ "command.createIndexes": { $exists: true } });   // watch a build</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Finding indexes worth dropping</h2>
+
+    <p>Every index slows down writes and consumes disk. <code>$indexStats</code> reports usage counts since the last server restart.</p>
+
+    <div class="example">
+      <p class="caption">Unused indexes since startup</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $indexStats: {} },
+  { $match: { "accesses.ops": 0, name: { $ne: "_id_" } } },
+  { $project: { name: 1, since: "$accesses.since", ops: "$accesses.ops" } }
+]);</code></pre>
+    </div>
+
+    <p>An index whose <code>ops</code> stays at zero across a full traffic cycle — including weekly reports and monthly batch jobs — is a candidate to drop. Never drop <code>_id_</code> or a unique-enforcing index without thinking; the rest is fair game.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Indexes, in one card</h3>
+    <dl>
+      <dt>Default</dt>             <dd>Single-field B-tree. Equality, range, sort.</dd>
+      <dt>Compound</dt>            <dd>Equality columns first, sort next, range last (ESR).</dd>
+      <dt>Multikey</dt>            <dd>Automatic on arrays. Max one array field per compound.</dd>
+      <dt>Hashed</dt>              <dd>For shard keys. Equality only — kills range queries.</dd>
+      <dt>Partial</dt>             <dd>Any filter expression. Smaller, often faster. Conditional uniqueness.</dd>
+      <dt>Wildcard</dt>            <dd>Schema-agnostic. One predicate at a time. Not a compound replacement.</dd>
+      <dt>Unique</dt>              <dd>Must include shard-key prefix on sharded collections.</dd>
+      <dt>TTL</dt>                 <dd>Auto-delete N seconds after a Date. Runs ~once a minute.</dd>
+      <dt>Collation</dt>           <dd>Case-/locale-aware. Query must match the index's collation.</dd>
+      <dt>Clustered</dt>           <dd>Storage in key order. Set at collection creation. <code>_id</code> typically.</dd>
+      <dt>Builds</dt>              <dd>Hybrid by default — non-blocking. No <code>CONCURRENTLY</code> flag.</dd>
+      <dt>Audit</dt>               <dd><code>$indexStats</code>; <code>accesses.ops: 0</code> over a full cycle → candidate drop.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/indexes/">Indexes overview</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/index-partial/">Partial indexes</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/index-ttl/">TTL indexes</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/index-wildcard/">Wildcard indexes</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/clustered-collections/">Clustered collections</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="geo-and-text-search.html">
+      <span class="label">← Previous</span>
+      <span class="title">Geospatial &amp; text search</span>
+    </a>
+    <a class="next" href="compound-indexes-esr.html">
+      <span class="label">Next →</span>
+      <span class="title">Compound indexes &amp; ESR</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

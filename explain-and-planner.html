@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>explain() &amp; the planner — MongoDB Study</title>
+  <meta name="description" content="queryPlanner vs executionStats vs allPlansExecution, stages, keysExamined vs docsExamined, the plan cache.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>explain() &amp; planner</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Indexes</span>
+      <h1>explain() &amp; the planner, <em>the only tool that doesn't lie</em></h1>
+      <p class="standfirst">Three verbosity levels, half a dozen stage names, and three numeric ratios that tell you whether the index is doing its job. Reading <code>explain()</code> is the skill that turns guesswork about performance into measurement.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">Every query goes through the same machinery: parse, generate candidate plans, race them briefly on a sample, cache the winner, execute. <code>explain()</code> exposes the plan tree, the stages each candidate ran, and (at the highest verbosity) the actual counters from execution. Three things to look at, in this order: which index was chosen, what the stage tree looks like, and how much work each stage did relative to what it returned.</p>
+  </section>
+
+  <section>
+    <h2>The three verbosity levels</h2>
+
+    <div class="data-table">
+      <p class="caption">explain() modes</p>
+      <table class="data">
+        <thead><tr><th>Mode</th><th>Returns</th><th>Use when</th></tr></thead>
+        <tbody>
+          <tr><td><code>"queryPlanner"</code> (default)</td><td>Chosen plan + rejected plans. No execution.</td><td>Quick check of "which index will it use?"</td></tr>
+          <tr><td><code>"executionStats"</code></td><td>Plus actual counters: time, docs examined, keys examined.</td><td>Almost always what you want.</td></tr>
+          <tr><td><code>"allPlansExecution"</code></td><td>Plus execution stats for every candidate plan.</td><td>When the planner picked the "wrong" one and you want to know what it considered.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">Invocations</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({ status: "open" }).explain();                       // queryPlanner
+db.orders.find({ status: "open" }).explain("executionStats");
+db.orders.find({ status: "open" }).explain("allPlansExecution");
+
+// works on aggregations too
+db.orders.explain("executionStats").aggregate([
+  { $match: { status: "open" } },
+  { $group: { _id: "$customer_id", n: { $sum: 1 } } }
+]);
+
+// and on updates and deletes — the count of matched/affected documents
+db.orders.explain("executionStats").updateMany({ status: "open" }, { $set: { reviewed: true } });</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The stage names</h2>
+
+    <div class="data-table">
+      <p class="caption">Plan stages and what they mean</p>
+      <table class="data">
+        <thead><tr><th>Stage</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>COLLSCAN</code></td><td>Scan every document. Slowest plan. Usually a missing index.</td></tr>
+          <tr><td><code>IXSCAN</code></td><td>Scan an index. Reports <code>keyPattern</code>, <code>indexName</code>, <code>indexBounds</code>.</td></tr>
+          <tr><td><code>FETCH</code></td><td>Look up the full document from the heap, after an <code>IXSCAN</code>.</td></tr>
+          <tr><td><code>SORT</code></td><td>In-memory sort. Costs <code>nReturned</code>-proportional memory; 100 MB default cap.</td></tr>
+          <tr><td><code>SORT_MERGE</code></td><td>Merge already-sorted streams (e.g. from <code>$or</code> using two indexes).</td></tr>
+          <tr><td><code>PROJECTION_DEFAULT</code> / <code>PROJECTION_COVERED</code></td><td>Apply projection. "Covered" means no FETCH needed.</td></tr>
+          <tr><td><code>LIMIT</code> / <code>SKIP</code></td><td>Trim the stream.</td></tr>
+          <tr><td><code>IDHACK</code></td><td>Special fast path for <code>find({ _id: x })</code>. Even faster than IXSCAN.</td></tr>
+          <tr><td><code>SUBPLAN</code></td><td><code>$or</code> evaluated as multiple sub-plans, results merged.</td></tr>
+          <tr><td><code>GROUP</code> / <code>SORT_KEY_GENERATOR</code></td><td>Aggregation pipeline stages.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Reading the plan tree</h2>
+
+    <p>The plan is a tree, printed bottom-up: the leaf stages produce documents, intermediate stages transform them, the root returns to the client. The fastest plans are short. The most damning plans contain <code>COLLSCAN</code>, or an <code>IXSCAN</code> followed by a <code>SORT</code> (the index was used to find the rows but not to order them).</p>
+
+    <div class="example">
+      <p class="caption">A healthy plan vs. a sick one</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// healthy: index serves filter AND sort, limit caps work
+{
+  stage: "LIMIT",
+  inputStage: {
+    stage: "FETCH",
+    inputStage: {
+      stage: "IXSCAN",
+      keyPattern: { status: 1, placed_at: -1 },
+      indexName:  "status_1_placed_at_-1",
+      direction:  "forward"
+    }
+  }
+}
+
+// sick: index served filter but not sort — in-memory sort over everything
+{
+  stage: "LIMIT",
+  inputStage: {
+    stage: "SORT",                          // ← the smell
+    sortPattern: { placed_at: -1 },
+    inputStage: {
+      stage: "FETCH",
+      inputStage: { stage: "IXSCAN", keyPattern: { status: 1 } }
+    }
+  }
+}</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The three numbers that matter</h2>
+
+    <p>In <code>executionStats</code>, three counters answer "is the index actually selective?"</p>
+
+    <ul>
+      <li><strong><code>nReturned</code></strong> — how many documents the query produced.</li>
+      <li><strong><code>totalDocsExamined</code></strong> — how many documents the engine inspected (FETCH count).</li>
+      <li><strong><code>totalKeysExamined</code></strong> — how many index entries it read.</li>
+    </ul>
+
+    <p>The ratios tell the story:</p>
+
+    <div class="data-table">
+      <p class="caption">Diagnosing by ratio</p>
+      <table class="data">
+        <thead><tr><th>Ratio</th><th>Healthy</th><th>What "bad" means</th></tr></thead>
+        <tbody>
+          <tr><td><code>keysExamined / nReturned</code></td><td>≈ 1</td><td>Index returned many wrong rows; bounds aren't tight (range too wide, missing leading column).</td></tr>
+          <tr><td><code>docsExamined / nReturned</code></td><td>≈ 1 (or 0 if covered)</td><td>FETCH had to verify many rows that the index couldn't confirm — a missing column for a residual filter.</td></tr>
+          <tr><td><code>docsExamined / keysExamined</code></td><td>Either equal or 0</td><td>Anything in between means the index narrowed, but not as much as it could have.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">Extracting the counters</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const e = db.orders
+  .find({ status: "open", placed_at: { $gte: cutoff } })
+  .sort({ placed_at: -1 })
+  .limit(20)
+  .explain("executionStats");
+
+print(e.executionStats.nReturned,
+      e.executionStats.totalKeysExamined,
+      e.executionStats.totalDocsExamined,
+      e.executionStats.executionTimeMillis);</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>The plan cache</h2>
+
+    <p>For each query "shape" — the literal values stripped out, the structure kept — MongoDB races candidate plans on the first invocation, picks the winner, and caches it. Subsequent queries of the same shape skip the race and go straight to the cached plan.</p>
+
+    <p>The cache invalidates when:</p>
+
+    <ul>
+      <li>An index is added or dropped.</li>
+      <li>The collection's catalog changes (re-create, schema validation tweaks).</li>
+      <li>The cached plan starts performing worse than its racing estimate by a notable factor (the "feedback" mechanism).</li>
+      <li><code>db.collection.getPlanCache().clear()</code> is called explicitly.</li>
+    </ul>
+
+    <div class="example">
+      <p class="caption">Inspecting the cache</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.getPlanCache().list();
+db.orders.getPlanCache().listQueryShapes();
+db.orders.getPlanCache().clear();                  // nuke everything
+db.orders.getPlanCache().clearPlansByQuery(
+  { status: "open" }                                // one shape
+);</code></pre>
+    </div>
+
+    <p>When a query is "slow today and was fast yesterday" and nothing in the data changed dramatically, the plan cache is the first place to look. A bad plan, once cached, sticks.</p>
+  </section>
+
+  <section>
+    <h2>The "rejected plans" pile</h2>
+
+    <p>At <code>allPlansExecution</code> verbosity, you see what the planner considered and rejected. This is the diagnostic for "why didn't it pick my index?" — typically the candidate you expected lost the race because the sample of data the planner saw didn't reflect the production distribution.</p>
+
+    <div class="example">
+      <p class="caption">Asking what was considered</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const e = db.orders.find({...}).explain("allPlansExecution");
+e.queryPlanner.rejectedPlans;                       // array of plan trees
+e.executionStats.allPlansExecution;                 // counters per candidate</code></pre>
+    </div>
+
+    <p>If the right plan was considered and lost — clear the cache, retry. If it wasn't considered, you're missing the index. If it was considered, won the race, but is still slow — your index needs to be tighter (more columns, partial filter, covering projection).</p>
+  </section>
+
+  <section>
+    <h2>SORT and the 100 MB limit</h2>
+
+    <p>If the plan contains a <code>SORT</code> stage, the engine builds a sort buffer in memory. By default, it's capped at 100 MB. Beyond that the query errors out — unless you allow disk use:</p>
+
+    <div class="example">
+      <p class="caption">When you really must sort more than 100 MB</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// for find()
+db.orders.find({}).sort({ placed_at: -1 }).allowDiskUse();
+
+// for aggregate() — same option name, second-arg form
+db.orders.aggregate(pipeline, { allowDiskUse: true });</code></pre>
+    </div>
+
+    <p>Disk-spilling is a fallback, not a target. If you're spilling, the real fix is either to push the sort into an index (so <code>SORT</code> disappears from the plan) or to reduce the input before the sort with an earlier <code>$match</code>.</p>
+  </section>
+
+  <section>
+    <h2>Explain on aggregations</h2>
+
+    <p>Pipelines explain a little differently — the output's <code>stages</code> array shows the actual stages that ran (after the optimizer's rewrites), and the first one usually contains the find-style sub-plan that fed the pipeline.</p>
+
+    <div class="example">
+      <p class="caption">Aggregation explain — what to look at</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.explain("executionStats").aggregate([
+  { $match: { status: "open" } },
+  { $sort:  { placed_at: -1 } },
+  { $limit: 20 }
+]);
+
+// look for:
+//   stages[0].$cursor.queryPlanner.winningPlan        — the read plan
+//   stages[0].$cursor.executionStats                  — counters for the read
+//   stages[*].executionTimeMillisEstimate             — per-stage timing</code></pre>
+    </div>
+
+    <p>The optimizer often collapses <code>$match</code> + <code>$sort</code> + <code>$limit</code> into the cursor that feeds the pipeline, which means the stages array can be shorter than what you wrote. That's a good sign, not a bug.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>explain(), in one card</h3>
+    <dl>
+      <dt>Default mode</dt>        <dd><code>queryPlanner</code> — what the plan would be. Use <code>"executionStats"</code> for counters.</dd>
+      <dt>Health smell #1</dt>     <dd><code>COLLSCAN</code> in the plan. Missing index.</dd>
+      <dt>Health smell #2</dt>     <dd><code>SORT</code> after <code>IXSCAN</code>. Index missing a sort column — push it in.</dd>
+      <dt>Three counters</dt>      <dd><code>nReturned</code>, <code>totalKeysExamined</code>, <code>totalDocsExamined</code>.</dd>
+      <dt>Ratios target ≈ 1</dt>   <dd><code>keysExamined/nReturned</code> and <code>docsExamined/nReturned</code> both ≈ 1.</dd>
+      <dt>Covered query</dt>       <dd><code>docsExamined = 0</code>. Stage shows <code>PROJECTION_COVERED</code>.</dd>
+      <dt>Plan cache</dt>          <dd>Per shape. <code>getPlanCache().clear()</code> when a previously-fast query goes bad.</dd>
+      <dt>Rejected plans</dt>      <dd><code>allPlansExecution</code> mode. Answers "why didn't it pick my index?"</dd>
+      <dt>Sort cap</dt>            <dd>100 MB. <code>allowDiskUse()</code> as a last resort — fix the plan first.</dd>
+      <dt>Aggregation</dt>         <dd><code>explain().aggregate(...)</code>; look at <code>stages[0].$cursor.queryPlanner</code>.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/method/db.collection.explain/"><code>explain</code> method</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/explain-results/"><code>explain</code> output reference</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/query-plans/">Query plans &amp; the plan cache</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="compound-indexes-esr.html">
+      <span class="label">← Previous</span>
+      <span class="title">Compound indexes &amp; ESR</span>
+    </a>
+    <a class="next" href="profiling.html">
+      <span class="label">Next →</span>
+      <span class="title">Profiling &amp; slow queries</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

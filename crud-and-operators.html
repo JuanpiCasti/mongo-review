@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CRUD &amp; query operators — MongoDB Study</title>
+  <meta name="description" content="insertOne, find, projection, updates, upserts, the operator zoo, and dot-notation surprises.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>CRUD &amp; operators</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Foundations</span>
+      <h1>CRUD &amp; query operators, <em>the working vocabulary</em></h1>
+      <p class="standfirst">Four verbs (insert, find, update, delete), one filter language, and roughly thirty operators worth knowing by heart. The surprises are almost all about how the operators interact with indexes and with arrays.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">Every operation in MongoDB takes a <em>filter document</em> — a small piece of BSON describing which documents to act on — and most also take an <em>update document</em> or a <em>projection</em>. Learning the operator zoo is mostly learning what each one does to those documents and which of them an index can serve cheaply.</p>
+  </section>
+
+  <section>
+    <h2>Inserts</h2>
+
+    <div class="example">
+      <p class="caption">The three insert shapes</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.insertOne({ name: "Ada", email: "ada@example.com" });
+
+db.users.insertMany([
+  { name: "Bob",   email: "bob@example.com" },
+  { name: "Carol", email: "carol@example.com" }
+], { ordered: false });                        // continue past dupes
+
+// upsert is a kind of insert
+db.users.updateOne(
+  { email: "ada@example.com" },
+  { $setOnInsert: { created_at: new Date() }, $set: { last_seen: new Date() } },
+  { upsert: true }
+);</code></pre>
+    </div>
+
+    <p><code>{ ordered: false }</code> turns <code>insertMany</code> from "stop at the first error" into "report every error, insert everything else." It is the right default for bulk loads. It is the wrong default when later documents depend on earlier ones — but they shouldn't, in a bulk insert.</p>
+  </section>
+
+  <section>
+    <h2>Reads — find &amp; projection</h2>
+
+    <p><code>find</code> returns a cursor; iterating it streams results. The second argument is a <em>projection</em>: a document of <code>1</code>s (include) or <code>0</code>s (exclude). You may not mix them, except for <code>_id</code>, which is included by default and can be excluded explicitly.</p>
+
+    <div class="example">
+      <p class="caption">Projection forms</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.find({ active: true }, { name: 1, email: 1 });           // include
+db.users.find({ active: true }, { _id: 0, name: 1, email: 1 });   // drop _id
+db.users.find({}, { password_hash: 0 });                          // exclude
+
+// projection on arrays
+db.posts.find({}, { comments: { $slice: 5 } });                   // first 5
+db.posts.find({}, { comments: { $slice: [-5, 5] } });             // last 5
+db.posts.find({ "comments.author": "ada" },
+              { "comments.$": 1 });                                // first match only</code></pre>
+    </div>
+
+    <p>An <em>aggregation</em> projection (<code>$project</code> stage) is more powerful than a find projection — it can compute new fields, rename, restructure. Find projection is intentionally cheap.</p>
+  </section>
+
+  <section>
+    <h2>The comparison and logical operators</h2>
+
+    <div class="data-table">
+      <p class="caption">The operators you'll type every day</p>
+      <table class="data">
+        <thead><tr><th>Operator</th><th>Meaning</th><th>Index-friendly?</th></tr></thead>
+        <tbody>
+          <tr><td><code>$eq</code> / implicit</td><td>Equality. <code>{ x: 1 }</code> means <code>{ x: { $eq: 1 } }</code>.</td><td>Yes — equality is the best case.</td></tr>
+          <tr><td><code>$ne</code></td><td>Not equal.</td><td><strong>No</strong> — scans the whole index then negates.</td></tr>
+          <tr><td><code>$gt</code> <code>$gte</code> <code>$lt</code> <code>$lte</code></td><td>Range.</td><td>Yes — but only the last column of a compound index, see ESR.</td></tr>
+          <tr><td><code>$in</code> / <code>$nin</code></td><td>Membership.</td><td><code>$in</code> yes; <code>$nin</code> no.</td></tr>
+          <tr><td><code>$exists</code></td><td>Field is present.</td><td>Yes for <code>true</code>; depends for <code>false</code>.</td></tr>
+          <tr><td><code>$type</code></td><td>Field is this BSON type.</td><td>Limited — usually evaluated post-fetch.</td></tr>
+          <tr><td><code>$regex</code></td><td>Pattern.</td><td>Only for anchored prefixes: <code>/^foo/</code>.</td></tr>
+          <tr><td><code>$and</code> <code>$or</code> <code>$nor</code> <code>$not</code></td><td>Boolean.</td><td><code>$or</code> may use index union; <code>$nor</code> / <code>$not</code> generally won't.</td></tr>
+          <tr><td><code>$expr</code></td><td>Aggregation expression in a query filter.</td><td>Only when the expression rewrites to indexable predicates.</td></tr>
+          <tr><td><code>$elemMatch</code></td><td>Array element matching all the listed sub-predicates.</td><td>Yes — multikey index can serve it.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">Real filters, real shapes</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// equality + range
+db.orders.find({ status: "open", placed_at: { $gte: ISODate("2026-05-01") } });
+
+// $in — a single index probe per value, merged
+db.users.find({ _id: { $in: [ObjectId("..."), ObjectId("...")] } });
+
+// $or — may use union of indexes, may not
+db.users.find({ $or: [ { email: "a@x" }, { phone: "+1555…" } ] });
+
+// $expr — compare two fields on the same document
+db.t.find({ $expr: { $gt: ["$updated_at", "$created_at"] } });</code></pre>
+    </div>
+
+    <aside class="marginalia">
+      <span class="label">The <code>$ne</code> trap</span>
+      <code>$ne</code> and <code>$nin</code> cannot use an index to <em>narrow</em> — they must read every index entry and reject the matches, then verify. On a large collection that's a full scan with extra steps. When you find yourself reaching for <code>$ne</code>, ask whether the query is really "everything except X" or whether it's a small enumerable set you could express with <code>$in</code>.
+    </aside>
+  </section>
+
+  <section>
+    <h2>$elemMatch versus dotted paths</h2>
+
+    <p>These look similar and behave differently when an array has more than one element matching different sub-predicates.</p>
+
+    <div class="example">
+      <p class="caption">When the two diverge</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.insertOne({
+  scores: [
+    { subject: "math",    score: 92 },
+    { subject: "history", score: 60 }
+  ]
+});
+
+// dotted path: each sub-predicate may match a different element
+db.t.find({ "scores.subject": "math", "scores.score": { $gt: 80 } });
+// → MATCHES — math AND >80 are satisfied, but by different elements? No:
+//   here they match the same element. Try with score: { $lt: 70 }:
+db.t.find({ "scores.subject": "math", "scores.score": { $lt: 70 } });
+// → still MATCHES — math exists, AND some element has score < 70 (history).
+//   That's almost certainly not what you wanted.
+
+// $elemMatch: every sub-predicate must match THE SAME element
+db.t.find({ scores: { $elemMatch: { subject: "math", score: { $lt: 70 } } } });
+// → does NOT match. Correct.</code></pre>
+    </div>
+
+    <p>Rule: any time you have two or more conditions on the same array's elements, use <code>$elemMatch</code>. The dotted form is for a single condition.</p>
+  </section>
+
+  <section>
+    <h2>Updates</h2>
+
+    <p><code>updateOne</code> updates the first match. <code>updateMany</code> updates every match. <code>replaceOne</code> overwrites the whole document, preserving only <code>_id</code>. The update document is a tree of <em>update operators</em> at the top level (any field name not starting with <code>$</code> means "you meant <code>replaceOne</code>, you got an error").</p>
+
+    <div class="data-table">
+      <p class="caption">The update operators</p>
+      <table class="data">
+        <thead><tr><th>Operator</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>$set</code></td><td>Set field(s). Creates them if missing.</td></tr>
+          <tr><td><code>$unset</code></td><td>Remove field(s).</td></tr>
+          <tr><td><code>$setOnInsert</code></td><td>Set only if the upsert created a new document.</td></tr>
+          <tr><td><code>$inc</code></td><td>Atomic numeric increment / decrement.</td></tr>
+          <tr><td><code>$mul</code></td><td>Atomic multiply.</td></tr>
+          <tr><td><code>$min</code> / <code>$max</code></td><td>Set if the new value is less / greater.</td></tr>
+          <tr><td><code>$rename</code></td><td>Rename a field.</td></tr>
+          <tr><td><code>$currentDate</code></td><td>Set to server time. Use this, not client time.</td></tr>
+          <tr><td>Array: <code>$push</code> <code>$pull</code> <code>$addToSet</code> <code>$pop</code></td><td>See <a href="array-updates.html">array updates</a>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">A typical multi-operator update</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.updateOne(
+  { _id: ObjectId("...") },
+  {
+    $set:    { status: "paid" },
+    $inc:    { revision: 1 },
+    $push:   { history: { at: new Date(), by: "ada", action: "mark_paid" } },
+    $currentDate: { updated_at: true }
+  }
+);</code></pre>
+    </div>
+
+    <p>Every <code>updateOne</code> on a single document is atomic — you cannot observe a half-applied state. This is the guarantee that lets most applications avoid transactions entirely.</p>
+  </section>
+
+  <section>
+    <h2>Aggregation-pipeline updates</h2>
+
+    <p>Since 4.2, the update document can be an array — a pipeline that produces the new shape from the old. This is how you express updates that depend on the existing value of multiple fields.</p>
+
+    <div class="example">
+      <p class="caption">Conditional update from current state</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.updateOne(
+  { _id: 1 },
+  [
+    { $set: {
+        tier: {
+          $switch: {
+            branches: [
+              { case: { $gte: ["$revenue", 10000] }, then: "platinum" },
+              { case: { $gte: ["$revenue", 1000]  }, then: "gold" }
+            ],
+            default: "silver"
+          }
+        }
+    } }
+  ]
+);</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>findAndModify family — read + write atomically</h2>
+
+    <p>When you need the document <em>back</em>, in the state before or after the update, in a single round trip:</p>
+
+    <div class="example">
+      <p class="caption">Atomic claim-a-job pattern</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const job = db.jobs.findOneAndUpdate(
+  { status: "ready" },
+  { $set: { status: "running", started_at: new Date(), worker: "w-42" } },
+  { sort: { priority: -1, created_at: 1 }, returnDocument: "after" }
+);
+// `job` is the claimed document, or null if none were ready.
+// No two workers can claim the same job.</code></pre>
+    </div>
+
+    <p><code>findOneAndDelete</code> and <code>findOneAndReplace</code> are the same shape. These three together cover the "consume one work item" pattern without needing a transaction.</p>
+  </section>
+
+  <section>
+    <h2>Bulk writes</h2>
+
+    <p>When you have a mixed batch — some inserts, some updates, some deletes — <code>bulkWrite</code> sends them in one round trip. Use <code>ordered: false</code> for parallel execution per shard.</p>
+
+    <div class="example">
+      <p class="caption">A mixed batch</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.bulkWrite([
+  { insertOne: { document: { name: "Ada" } } },
+  { updateOne: { filter: { name: "Bob" },   update: { $set: { active: true } } } },
+  { updateMany:{ filter: { tier: "gold" },  update: { $inc: { credits: 100 } } } },
+  { deleteOne: { filter: { name: "Carol" } } }
+], { ordered: false });</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Deletes</h2>
+
+    <div class="example">
+      <p class="caption">The two delete shapes</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.sessions.deleteOne({ _id: "abc" });
+db.sessions.deleteMany({ expires_at: { $lt: new Date() } });</code></pre>
+    </div>
+
+    <p>For automatic cleanup, a <a href="indexes.html">TTL index</a> is almost always better than a cron job calling <code>deleteMany</code>.</p>
+  </section>
+
+  <section>
+    <h2>Dot notation, and what it does to types</h2>
+
+    <p>Dot notation traverses both objects and arrays — and that overlap is the source of most of the confusion.</p>
+
+    <div class="example">
+      <p class="caption">One path, two behaviours</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.insertMany([
+  { _id: 1, a: { b: 1 } },                  // object
+  { _id: 2, a: [ { b: 1 }, { b: 2 } ] }     // array of objects
+]);
+
+db.t.find({ "a.b": 1 });
+// → matches both. Dotted path looks into the object AND into each array element.
+
+// numeric path step means "this index of the array"
+db.t.find({ "a.0.b": 1 });
+// → matches _id: 2 only
+
+// to disambiguate, ask the type:
+db.t.find({ a: { $type: "array" }, "a.b": 1 });</code></pre>
+    </div>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>CRUD, in one card</h3>
+    <dl>
+      <dt>Insert</dt>             <dd><code>insertOne</code> / <code>insertMany</code>. Use <code>{ ordered: false }</code> for bulk loads.</dd>
+      <dt>Upsert</dt>             <dd><code>updateOne</code> with <code>{ upsert: true }</code> and <code>$setOnInsert</code> for fields set only on creation.</dd>
+      <dt>Projection</dt>         <dd>All 1s or all 0s. <code>_id</code> is the only mixable field. <code>$slice</code> on arrays.</dd>
+      <dt><code>$ne</code> / <code>$nin</code></dt><dd>Don't narrow via index. Rewrite as <code>$in</code> when possible.</dd>
+      <dt>Array sub-conditions</dt><dd>Two or more on one array → <code>$elemMatch</code>. One → dotted path is fine.</dd>
+      <dt>Single-doc atomicity</dt><dd>Every <code>updateOne</code> is atomic. Usually you don't need a transaction.</dd>
+      <dt><code>findOneAndUpdate</code></dt><dd>Atomic read+write, returns the document. The work-queue primitive.</dd>
+      <dt>Pipeline updates</dt>   <dd>Update doc as array of stages: lets the new value depend on the old.</dd>
+      <dt>Bulk</dt>               <dd><code>bulkWrite</code> for mixed batches; <code>ordered: false</code> for parallel.</dd>
+      <dt>Dot notation</dt>       <dd>Traverses both objects and arrays. <code>"a.0.b"</code> is index 0 specifically.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/query/">Query operators</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/update/">Update operators</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/method/db.collection.findOneAndUpdate/"><code>findOneAndUpdate</code></a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/document/#dot-notation">Dot notation</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="schema-and-modeling.html">
+      <span class="label">← Previous</span>
+      <span class="title">Schema design</span>
+    </a>
+    <a class="next" href="aggregation-pipeline.html">
+      <span class="label">Next →</span>
+      <span class="title">The aggregation pipeline</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

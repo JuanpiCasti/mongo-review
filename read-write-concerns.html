@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Read &amp; write concerns — MongoDB Study</title>
+  <meta name="description" content="w:majority, the four read concerns, read preferences, causal consistency, and how they compose.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Read &amp; write concerns</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Concurrency</span>
+      <h1>Read &amp; write concerns, <em>and the latency/durability dial</em></h1>
+      <p class="standfirst">Write concern decides when an acknowledgment counts as durable. Read concern decides what "the data" means at read time. Together with read preference, they form the matrix that lets you trade latency for durability and recency for staleness.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">A replica set is a small, asynchronous distributed system. Whether a write is durable, whether a read is current, whether a query was routed to the freshest node — none of these are universal facts; they're knobs. The three knobs are <strong>write concern</strong>, <strong>read concern</strong>, and <strong>read preference</strong>. Most outages and "lost data" incidents trace to a wrong combination.</p>
+  </section>
+
+  <section>
+    <h2>Write concern: when is a write acknowledged?</h2>
+
+    <p>The shape: <code>{ w: &lt;value&gt;, j: &lt;bool&gt;, wtimeout: &lt;ms&gt; }</code>. <code>w</code> sets how many replicas must confirm; <code>j</code> requires the write to be journaled on those replicas; <code>wtimeout</code> bounds how long to wait before giving up.</p>
+
+    <div class="data-table">
+      <p class="caption">The w values</p>
+      <table class="data">
+        <thead><tr><th>w</th><th>Acknowledged when</th><th>Use when</th></tr></thead>
+        <tbody>
+          <tr><td><code>0</code></td><td>Never (fire and forget).</td><td>Almost never. Logs that you can lose.</td></tr>
+          <tr><td><code>1</code></td><td>Primary has applied it (in memory).</td><td>Low-latency writes you can afford to lose on primary failure.</td></tr>
+          <tr><td><code>"majority"</code></td><td>A majority of voting members has applied it.</td><td>Default. The threshold for "durable" — survives any single-node failure.</td></tr>
+          <tr><td><code>&lt;N&gt;</code></td><td>Exactly <code>N</code> members.</td><td>Rare. Almost always you mean "majority."</td></tr>
+          <tr><td>tag set</td><td>A custom replica-set tag rule.</td><td>Geo-replicated clusters where you want acknowledgment from a specific data center.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">Setting write concern</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// per-operation
+db.orders.insertOne(
+  { _id: 1, total: 100 },
+  { writeConcern: { w: "majority", j: true, wtimeout: 5000 } }
+);
+
+// collection-default isn't a thing — set it at the connection/driver level instead
+// e.g. in the connection string: ?w=majority&j=true</code></pre>
+    </div>
+
+    <p><code>j: true</code> means each acknowledging member has fsync'd the write to its journal — survives a process crash on that node. <code>w: "majority"</code> without <code>j: true</code> survives a primary crash (because someone else has it) but may be lost in a full power outage. Default journaling on the server makes <code>j: true</code> the practical default in any case.</p>
+
+    <aside class="marginalia">
+      <span class="label">w-timeout is a write-concern timeout, not a write timeout</span>
+      <code>wtimeout</code> only bounds the wait for replicas to acknowledge. The primary may have already applied the write when the timeout fires — the operation isn't rolled back. Read errors carefully.
+    </aside>
+  </section>
+
+  <section>
+    <h2>Read concern: what does "the data" mean?</h2>
+
+    <div class="data-table">
+      <p class="caption">The four read concerns you'll actually pick</p>
+      <table class="data">
+        <thead><tr><th>Read concern</th><th>Sees</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td><code>"local"</code></td><td>The most recent data on the queried node, regardless of replication state.</td><td>Default for primary reads. May expose writes that get rolled back.</td></tr>
+          <tr><td><code>"available"</code></td><td>Like <code>local</code>, with looser guarantees on sharded reads.</td><td>Default for secondary reads in some cases. Rarely set explicitly.</td></tr>
+          <tr><td><code>"majority"</code></td><td>Only writes that have been acknowledged by a majority — won't be rolled back.</td><td>The cautious default. Slightly stale; never wrong.</td></tr>
+          <tr><td><code>"linearizable"</code></td><td>The freshest possible read, reflecting every committed write.</td><td>Expensive — does a no-op write to confirm primary status. Primary only.</td></tr>
+          <tr><td><code>"snapshot"</code></td><td>Reads from a consistent point-in-time snapshot.</td><td>Inside transactions, or for ad-hoc consistent multi-doc reads.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">Setting read concern</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({ status: "open" }).readConcern("majority");
+
+db.orders.aggregate(pipeline, { readConcern: { level: "majority" } });</code></pre>
+    </div>
+
+    <p>The trap with <code>"local"</code> is rollback. If you read a write at <code>"local"</code> that the primary later rolls back (because a network partition cost it majority), your application has seen a value that no longer exists. <code>"majority"</code> reads see only what survives.</p>
+  </section>
+
+  <section>
+    <h2>Read preference: which node?</h2>
+
+    <p>Independent of read concern. Read preference decides <em>which</em> replica-set member serves the read.</p>
+
+    <div class="data-table">
+      <p class="caption">Read preferences</p>
+      <table class="data">
+        <thead><tr><th>Preference</th><th>Routes to</th><th>Trade-off</th></tr></thead>
+        <tbody>
+          <tr><td><code>primary</code></td><td>Primary only.</td><td>Default. Freshest data. Can't read during failover.</td></tr>
+          <tr><td><code>primaryPreferred</code></td><td>Primary if available, else a secondary.</td><td>Read during failover. Brief staleness possible.</td></tr>
+          <tr><td><code>secondary</code></td><td>A secondary, never the primary.</td><td>Offloads reads. Staleness up to replication lag.</td></tr>
+          <tr><td><code>secondaryPreferred</code></td><td>A secondary if available, else primary.</td><td>Read scaling with fallback.</td></tr>
+          <tr><td><code>nearest</code></td><td>Whichever node has the lowest network latency.</td><td>Geo-distributed reads. No freshness guarantee.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">A read scaled to secondaries</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.find({ status: "closed" }).readPref("secondary");
+
+// tagged: pin reads to a specific region
+db.orders.find({})
+   .readPref("secondaryPreferred", [ { region: "eu-west" } ]);</code></pre>
+    </div>
+
+    <div class="callout pitfall">
+      <span class="callout-label">Secondary reads are not free scaling</span>
+      <p>Reading from secondaries doesn't multiply throughput proportionally — every secondary is still applying every write that the primary applies, so its CPU and disk are mostly committed to replication. Secondaries are good for read isolation (don't slow down primaries with reporting queries), not for naive load distribution. And remember: secondaries can be arbitrarily stale.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Causal consistency</h2>
+
+    <p>"Read your own writes" across nodes. Without it, a write to the primary followed by a read from a secondary may not see that write. With it — a <em>causally consistent session</em> — the driver tags reads with the cluster timestamp of the last write, and the secondary blocks until it has caught up to that point.</p>
+
+    <div class="example">
+      <p class="caption">A session that guarantees read-your-writes</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">const session = db.getMongo().startSession({ causalConsistency: true });
+const orders  = session.getDatabase("shop").orders;
+
+orders.insertOne({ _id: 1, status: "open" }, { session });
+const back = orders.findOne({ _id: 1 }, { session });   // sees the write,
+                                                        // even if routed to a secondary
+session.endSession();</code></pre>
+    </div>
+
+    <p>Causal consistency costs latency on secondary reads — they may wait for replication to catch up — but never longer than reading from the primary would have. In practice, drivers enable it by default for explicit sessions.</p>
+  </section>
+
+  <section>
+    <h2>Composition: the matrix</h2>
+
+    <p>The three knobs combine. Some pairings are cheap-and-useful; others are paradoxical.</p>
+
+    <div class="data-table">
+      <p class="caption">Common combinations</p>
+      <table class="data">
+        <thead><tr><th>Write</th><th>Read</th><th>Pref</th><th>Use case</th></tr></thead>
+        <tbody>
+          <tr><td><code>majority</code></td><td><code>majority</code></td><td><code>primary</code></td><td>The cautious default. No surprises. Slightly higher latency on writes.</td></tr>
+          <tr><td><code>majority</code></td><td><code>majority</code></td><td><code>secondaryPreferred</code></td><td>Read scaling with durable, never-rolled-back data. Staleness possible.</td></tr>
+          <tr><td><code>majority</code></td><td><code>local</code></td><td><code>primary</code></td><td>Fast reads, but reads may see writes that get rolled back. Usually wrong.</td></tr>
+          <tr><td><code>1</code></td><td><code>local</code></td><td><code>primary</code></td><td>Fastest. Reasonable for telemetry / logs you can afford to lose.</td></tr>
+          <tr><td><code>majority</code></td><td><code>linearizable</code></td><td><code>primary</code></td><td>Maximum consistency. Highest latency. Pay this only when correctness demands it.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Inside transactions</h2>
+
+    <p>Transactions enforce their own concerns: default <code>readConcern: "snapshot"</code> and <code>writeConcern: { w: "majority" }</code>. You can override either, but the safe defaults are usually the right answer. See <a href="transactions.html">transactions</a> for the full mechanics.</p>
+
+    <p>Note that transactions <em>cannot</em> run with <code>writeConcern.w &lt; "majority"</code> if you want the durability guarantees the transaction is selling. Mixing weak concerns into a transaction defeats most of its purpose.</p>
+  </section>
+
+  <section>
+    <h2>The retryable-write switch</h2>
+
+    <p>Separately from write concern, modern drivers enable <em>retryable writes</em> by default. If a write fails with a transient network error, the driver retries it once, and the server uses the session ID + a logical operation ID to ensure the write isn't applied twice.</p>
+
+    <p>This is what makes <code>w: "majority"</code> safe in the face of primary stepdowns: the driver retries against the new primary, and the write is exactly-once. There's nothing to configure in most cases — but check that your driver's connection string includes <code>retryWrites=true</code> (it does by default in all currently-supported drivers).</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Read &amp; write concerns, in one card</h3>
+    <dl>
+      <dt>w: "majority"</dt>       <dd>The durability threshold. Survives any single-node failure.</dd>
+      <dt>j: true</dt>             <dd>Each ack also fsync'd to journal. Default-journaling makes this the practical default.</dd>
+      <dt>readConcern: "local"</dt><dd>Default. Fast. May see writes that get rolled back.</dd>
+      <dt>readConcern: "majority"</dt><dd>Slightly stale; never wrong. The cautious default.</dd>
+      <dt>readConcern: "linearizable"</dt><dd>Freshest possible. Expensive. Primary only.</dd>
+      <dt>readConcern: "snapshot"</dt><dd>Inside transactions, or for consistent multi-doc reads.</dd>
+      <dt>readPref</dt>            <dd><code>primary</code> default. <code>secondary</code>/<code>nearest</code> for isolation/geo, not blind scaling.</dd>
+      <dt>Causal session</dt>      <dd>Read your own writes across nodes. Default for explicit sessions.</dd>
+      <dt>Don't mix</dt>           <dd><code>w: "majority"</code> with <code>readConcern: "local"</code> is usually wrong.</dd>
+      <dt>Retryable writes</dt>    <dd>On by default. Makes <code>w: "majority"</code> exactly-once under failover.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/write-concern/">Write concern</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/read-concern/">Read concern</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/read-preference/">Read preference</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/core/causal-consistency-read-write-concerns/">Causal consistency</a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="transactions.html">
+      <span class="label">← Previous</span>
+      <span class="title">Transactions</span>
+    </a>
+    <a class="next" href="schema-validation.html">
+      <span class="label">Next →</span>
+      <span class="title">Schema validation</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

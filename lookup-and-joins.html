@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$lookup &amp; joins — MongoDB Study</title>
+  <meta name="description" content="Equality and pipeline $lookup, uncorrelated subqueries, $graphLookup, and when to denormalize.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>$lookup &amp; joins</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Querying</span>
+      <h1>$lookup, <em>or, the join that isn't a join</em></h1>
+      <p class="standfirst">MongoDB's left-outer-join lookalike. Cheap when one side is small and the other is indexed; expensive in every other case. The two forms, the three optimizations, and the one rule — usually, you shouldn't need it.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede"><strong><code>$lookup</code></strong> is a left outer join — every input document gets an array field holding the matching documents from another collection. The matching documents may be zero (left join, kept), one, or many. Two syntaxes: the simple equality form, and the pipeline form that lets you correlate and filter inside the join.</p>
+  </section>
+
+  <section>
+    <h2>The equality form</h2>
+
+    <div class="example">
+      <p class="caption">Orders joined to customers</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $match: { status: "paid" } },
+  { $lookup: {
+      from:         "customers",
+      localField:   "customer_id",
+      foreignField: "_id",
+      as:           "customer"
+  } },
+  { $unwind: "$customer" }                       // one-to-one: flatten the array
+]);</code></pre>
+    </div>
+
+    <p>The output is the input document with a new field <code>customer</code>, whose value is an <em>array</em> of every matching customer document. For a one-to-one relationship, <code>$unwind</code> immediately after collapses it to a sub-document.</p>
+
+    <p><strong>The index that matters</strong> is on the <em>foreign</em> field — here, <code>customers._id</code>, which is automatic. If the foreign field isn't <code>_id</code>, create an index on it or the join becomes a collection scan per input row.</p>
+  </section>
+
+  <section>
+    <h2>The pipeline form</h2>
+
+    <p>Equality is not always enough. The pipeline form lets you correlate by arbitrary expressions, project, filter, sort, and limit <em>inside</em> the join — so the array attached to each input doc is exactly the slice you wanted.</p>
+
+    <div class="example">
+      <p class="caption">Each user's three most recent paid orders</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.users.aggregate([
+  { $match: { active: true } },
+  { $lookup: {
+      from: "orders",
+      let:  { uid: "$_id" },
+      pipeline: [
+        { $match: {
+            $expr: { $eq: ["$customer_id", "$$uid"] },
+            status: "paid"
+        } },
+        { $sort:    { placed_at: -1 } },
+        { $limit:   3 },
+        { $project: { _id: 1, total: 1, placed_at: 1 } }
+      ],
+      as: "recent_orders"
+  } }
+]);</code></pre>
+    </div>
+
+    <p>Outside the sub-pipeline, variables defined in <code>let</code> are referenced with <code>$$name</code>. Inside, <code>$field</code> refers to the joined-collection field; <code>$$uid</code> refers to the input document's field carried in via <code>let</code>.</p>
+
+    <aside class="marginalia">
+      <span class="label">$expr is the bridge</span>
+      Inside the sub-pipeline, plain <code>{ customer_id: "$$uid" }</code> does <em>not</em> work — it would compare to the literal string <code>"$$uid"</code>. You have to wrap field-vs-field comparisons in <code>$expr</code>, which switches to aggregation-expression evaluation.
+    </aside>
+  </section>
+
+  <section>
+    <h2>Uncorrelated subqueries</h2>
+
+    <p>A pipeline-form <code>$lookup</code> with no <code>let</code> is uncorrelated — the same sub-query runs once and the result is attached to every input document. Useful for joining against a small, query-independent lookup table.</p>
+
+    <div class="example">
+      <p class="caption">Tag every order with the current FX rates</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.orders.aggregate([
+  { $match: { placed_at: { $gte: ISODate("2026-05-01") } } },
+  { $lookup: {
+      from: "fx_rates",
+      pipeline: [
+        { $match: { date: ISODate("2026-05-21") } },
+        { $project: { _id: 0, rates: 1 } }
+      ],
+      as: "fx"
+  } }
+]);</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>$graphLookup — recursive joins</h2>
+
+    <p>For hierarchies and graphs: org charts, comment threads, category trees, dependency graphs. <code>$graphLookup</code> walks the relationship to a configurable depth, returning every reachable document.</p>
+
+    <div class="example">
+      <p class="caption">All ancestors of an employee</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.employees.aggregate([
+  { $match: { _id: ObjectId("...") } },
+  { $graphLookup: {
+      from:             "employees",
+      startWith:        "$reports_to",
+      connectFromField: "reports_to",
+      connectToField:   "_id",
+      as:               "chain",
+      maxDepth:         10,
+      depthField:       "depth"
+  } }
+]);</code></pre>
+    </div>
+
+    <p>The walk is breadth-first; <code>depthField</code> is the distance from the start. Create an index on <code>connectToField</code>, set <code>maxDepth</code> defensively, and remember that the result array is unsorted unless you <code>$sort</code> afterward.</p>
+  </section>
+
+  <section>
+    <h2>The cost model — three things determine speed</h2>
+
+    <ol>
+      <li><strong>Size of the outer (input) stream.</strong> The join runs once per input document. Filter aggressively before the <code>$lookup</code>.</li>
+      <li><strong>Index on the foreign field.</strong> Without it, every probe is a collection scan. With it, every probe is a B-tree descent.</li>
+      <li><strong>Cardinality of the match.</strong> Each input document's <code>as</code> array grows with the number of matches. If average cardinality is high, the intermediate document gets huge — sometimes brushing the 16 MB limit per input row.</li>
+    </ol>
+
+    <div class="callout pitfall">
+      <span class="callout-label">Joining the small side onto the big side</span>
+      <p><code>$lookup</code> is asymmetric: it iterates the outer (<code>$lookup</code>'s pipeline input) and probes the inner (<code>from</code> collection). Always make the outer the smaller, more selective side. "Customers with recent orders" should drive from customers, looking up orders — not the other way around.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Sharded collections in $lookup</h2>
+
+    <p>Up through 4.4, the <code>from</code> collection of a <code>$lookup</code> had to be unsharded. From 5.1 onward, sharded <code>from</code> collections are supported in most contexts, but the join still runs through <code>mongos</code> and may scatter-gather depending on whether the foreign field is the shard key. If it is, the lookup targets a single shard per probe. If it isn't, every probe touches every shard.</p>
+
+    <p>This is one of the structural reasons sharded clusters reward denormalization. A <code>$lookup</code> that scatter-gathers per input row is the kind of plan that "works in staging" and then collapses in production.</p>
+  </section>
+
+  <section>
+    <h2>When to denormalize instead</h2>
+
+    <p>Three signals that a <code>$lookup</code> is the wrong tool, even if it works:</p>
+
+    <ul>
+      <li><strong>It's on the read path of every page load.</strong> A latency-critical query that's a join is paying join cost forever. The Extended Reference pattern moves the cost to write time, once.</li>
+      <li><strong>The foreign collection is huge and the matching documents are tiny.</strong> If you only ever read three fields from <code>customers</code>, denormalize those three fields onto orders. Maintenance is a write-time concern, not a read-time one.</li>
+      <li><strong>You're chaining two or more <code>$lookup</code>s.</strong> Each multiplies the intermediate document size. Two joins is usually fine; four is a sign you've drifted into "doing SQL in Mongo."</li>
+    </ul>
+
+    <div class="callout note">
+      <span class="callout-label">The rule of thumb</span>
+      <p><code>$lookup</code> for occasional or analytical queries; denormalization for hot paths. If you find yourself adding indexes <em>specifically</em> to make a <code>$lookup</code> fast, you're past the point where denormalization would have been cheaper.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>$lookup vs. the application-side join</h2>
+
+    <p>The other option, always available, is to do the join in the application: fetch the parents, collect the foreign keys, issue a second query with <code>$in</code>, stitch the results client-side. Compared to <code>$lookup</code>:</p>
+
+    <div class="data-table">
+      <p class="caption">Server-side vs application-side</p>
+      <table class="data">
+        <thead><tr><th></th><th><code>$lookup</code></th><th>App-side ($in)</th></tr></thead>
+        <tbody>
+          <tr><td>Round trips</td><td>One.</td><td>Two.</td></tr>
+          <tr><td>Server CPU</td><td>Higher.</td><td>Lower.</td></tr>
+          <tr><td>Network</td><td>Less — single result stream.</td><td>More — two result streams.</td></tr>
+          <tr><td>Sharded foreign</td><td>May scatter-gather.</td><td>Routed by <code>mongos</code> per <code>$in</code> probe.</td></tr>
+          <tr><td>Flexibility</td><td>Bound to the pipeline shape.</td><td>Anything you can write in code.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Neither is universally better. For one-shot analytical work, <code>$lookup</code> wins on round trips. For high-throughput read paths over sharded data, app-side joins are often less surprising.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>$lookup, in one card</h3>
+    <dl>
+      <dt>Two forms</dt>           <dd>Equality (<code>localField</code>/<code>foreignField</code>) and pipeline (<code>let</code> + sub-pipeline).</dd>
+      <dt>Output</dt>              <dd>Adds an array field — empty if no match (left join). <code>$unwind</code> for 1:1.</dd>
+      <dt>The index</dt>           <dd>Always on the <em>foreign</em> field. Without it, the join is a collection scan per input row.</dd>
+      <dt>$expr inside</dt>        <dd>Field-vs-field comparisons in a pipeline-form match need <code>$expr</code>; <code>$$var</code> for outer references.</dd>
+      <dt>Drive from the small side</dt><dd>Filter the outer pipeline first; <code>$lookup</code> against the indexed inner.</dd>
+      <dt>Sharded <code>from</code></dt><dd>Supported in 5.1+. Scatter-gathers unless the foreign field is the shard key.</dd>
+      <dt>$graphLookup</dt>        <dd>Recursive walk. <code>startWith</code>, <code>connectFromField</code>, <code>connectToField</code>. Cap <code>maxDepth</code>.</dd>
+      <dt>When to deny</dt>        <dd>Hot read paths, three+ chained joins, huge foreign / tiny extract — denormalize instead.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"><code>$lookup</code></a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/aggregation/graphLookup/"><code>$graphLookup</code></a></li>
+      <li><a href="schema-and-modeling.html">Schema design</a> — when to denormalize</li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="aggregation-pipeline.html">
+      <span class="label">← Previous</span>
+      <span class="title">The aggregation pipeline</span>
+    </a>
+    <a class="next" href="array-updates.html">
+      <span class="label">Next →</span>
+      <span class="title">Array &amp; embedded updates</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>

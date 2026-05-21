@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Array &amp; embedded updates — MongoDB Study</title>
+  <meta name="description" content="Positional operators, $push / $pull / $addToSet, arrayFilters, and matching the element vs the document.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="mark"></span> MongoDB Study <em>— a review</em></a>
+  <nav>
+    <a href="index.html">Contents</a>
+    <details class="chapter-menu"><summary>Array updates</summary></details>
+  </nav>
+</header>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="title-block">
+      <span class="eyebrow">Querying</span>
+      <h1>Array &amp; embedded updates, <em>and the positional zoo</em></h1>
+      <p class="standfirst">The four positional operators (<code>$</code>, <code>$[]</code>, <code>$[&lt;id&gt;]</code>, by index) cover every "update inside an array" you'll ever write. The trick is keeping straight which one matches the element and which one matches the document.</p>
+    </div>
+  </header>
+
+  <section>
+    <p class="lede">Updates inside arrays are where MongoDB's expressiveness comes out — and where most subtle bugs hide. The filter selects which <em>documents</em> to update; the update operators select which <em>elements</em> inside them to modify. Mix the two up and you'll update the wrong element of the right document.</p>
+  </section>
+
+  <section>
+    <h2>The positional operators, side by side</h2>
+
+    <div class="data-table">
+      <p class="caption">Which element each operator targets</p>
+      <table class="data">
+        <thead><tr><th>Operator</th><th>Targets</th><th>Selected by</th></tr></thead>
+        <tbody>
+          <tr><td><code>arr.N</code></td><td>The element at index <em>N</em>.</td><td>Position.</td></tr>
+          <tr><td><code>arr.$</code></td><td>The first element that matched the filter.</td><td>The query filter on the same path.</td></tr>
+          <tr><td><code>arr.$[]</code></td><td>Every element.</td><td>(All of them.)</td></tr>
+          <tr><td><code>arr.$[&lt;id&gt;]</code></td><td>Each element matching the named <code>arrayFilters</code> condition.</td><td>An <code>arrayFilters</code> clause.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>By index — simple and rare</h2>
+
+    <div class="example">
+      <p class="caption">Update the second element directly</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.updateOne(
+  { _id: 1 },
+  { $set: { "items.1.qty": 5 } }
+);</code></pre>
+    </div>
+
+    <p>Useful only when the position is genuinely known and fixed. Almost every real-world array update wants one of the matching forms instead.</p>
+  </section>
+
+  <section>
+    <h2>$ — the first matched element</h2>
+
+    <p>The classic. The query selects a document and identifies an array element; <code>arr.$</code> in the update then refers to that exact element.</p>
+
+    <div class="example">
+      <p class="caption">Mark a single comment as approved</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.posts.updateOne(
+  { _id: postId, "comments.id": commentId },
+  { $set: { "comments.$.approved": true } }
+);</code></pre>
+    </div>
+
+    <p>The rules: the filter <em>must</em> reference the array path that <code>$</code> resolves to, and <code>$</code> resolves to exactly <em>one</em> element — the first match. If you need every match, that's <code>$[&lt;id&gt;]</code>.</p>
+
+    <div class="callout pitfall">
+      <span class="callout-label">$ resolves once, even for updateMany</span>
+      <p>Inside <code>updateMany</code>, <code>$</code> still resolves to one element <em>per document</em> — the first matching element within each. Two elements per document that should both be updated need <code>$[&lt;id&gt;]</code>, not <code>$</code>.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>$[] — every element</h2>
+
+    <div class="example">
+      <p class="caption">Touch every line item</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// add a 'tax' field to every item in every order
+db.orders.updateMany({}, { $set: { "items.$[].tax": 0 } });
+
+// increment every score by 1
+db.scores.updateMany({}, { $inc: { "values.$[]": 1 } });</code></pre>
+    </div>
+
+    <p>Cheap, easy to misuse. There's no filter on the elements — every one in the array is touched. Mostly useful for schema migrations and bulk corrections.</p>
+  </section>
+
+  <section>
+    <h2>$[&lt;id&gt;] with arrayFilters — every element that matches a condition</h2>
+
+    <p>The most flexible form. Define one or more named conditions in <code>arrayFilters</code>; reference them in the update path.</p>
+
+    <div class="example">
+      <p class="caption">Approve every comment by a given user</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.posts.updateMany(
+  {},
+  { $set: { "comments.$[c].approved": true } },
+  { arrayFilters: [ { "c.author": "ada" } ] }
+);
+
+// nested: discount every line item in every order over $100, only for VIP customers
+db.orders.updateMany(
+  { tier: "vip" },
+  { $mul: { "items.$[i].price": 0.9 } },
+  { arrayFilters: [ { "i.price": { $gt: 100 } } ] }
+);</code></pre>
+    </div>
+
+    <p>The identifier (<code>c</code>, <code>i</code>) is arbitrary — it just has to match between the path and the filter. Multiple filters are independent and can target different arrays in the same update.</p>
+  </section>
+
+  <section>
+    <h2>The matching-element confusion</h2>
+
+    <p>This is the single biggest source of bugs in array updates. Two cases that look almost identical:</p>
+
+    <div class="example">
+      <p class="caption">Same filter, different behaviour</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// "Update the comment that's both by Ada AND posted on 2026-05-21"
+
+// WRONG — the two conditions don't have to match the same element
+db.posts.updateOne(
+  { "comments.author": "ada", "comments.posted_at": ISODate("2026-05-21") },
+  { $set: { "comments.$.approved": true } }
+);
+// → might select a comment by Ada from a different day, or a comment from
+//   2026-05-21 by someone else, because the two conditions can match different
+//   elements. The $ then resolves to one of them.
+
+// RIGHT — $elemMatch ties both conditions to a single element
+db.posts.updateOne(
+  { comments: { $elemMatch: { author: "ada", posted_at: ISODate("2026-05-21") } } },
+  { $set: { "comments.$.approved": true } }
+);</code></pre>
+    </div>
+
+    <p>Same lesson as the <a href="crud-and-operators.html">CRUD chapter</a>: whenever two or more sub-conditions are supposed to apply to the same array element, you want <code>$elemMatch</code>.</p>
+  </section>
+
+  <section>
+    <h2>$push, $pull, $addToSet, $pop</h2>
+
+    <p>The element-adding and -removing operators.</p>
+
+    <div class="data-table">
+      <p class="caption">Array mutation operators</p>
+      <table class="data">
+        <thead><tr><th>Operator</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>$push</code></td><td>Append an element. With <code>$each</code> / <code>$slice</code> / <code>$sort</code> / <code>$position</code>: append many, cap length, sort the array, insert at a position.</td></tr>
+          <tr><td><code>$addToSet</code></td><td>Append unless an equal element already exists. Equality is whole-document.</td></tr>
+          <tr><td><code>$pull</code></td><td>Remove every element matching a predicate. The predicate is a mini-query, not a position.</td></tr>
+          <tr><td><code>$pullAll</code></td><td>Remove every element equal to one in a given list.</td></tr>
+          <tr><td><code>$pop</code></td><td><code>1</code> = remove last, <code>-1</code> = remove first.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="example">
+      <p class="caption">$push with the full toolkit — a capped "recent N" array</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// keep the most recent 50 events, sorted newest first
+db.users.updateOne(
+  { _id: uid },
+  { $push: {
+      recent_events: {
+        $each:  [ { type: "login", at: new Date() } ],
+        $sort:  { at: -1 },
+        $slice: 50
+      }
+  } }
+);</code></pre>
+    </div>
+
+    <div class="example">
+      <p class="caption">$pull — predicate-based removal</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">// remove every comment by a banned user
+db.posts.updateMany(
+  {},
+  { $pull: { comments: { author: { $in: bannedUsers } } } }
+);
+
+// remove every score under 50
+db.exams.updateMany({}, { $pull: { scores: { $lt: 50 } } });</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>$addToSet and why "set" is misleading</h2>
+
+    <p><code>$addToSet</code> is "add unless an equal element already exists." Equality is BSON-equal, which means whole-document, ordered-fields equality. Two objects with the same fields in a different order are not equal. Two doubles that look the same but were stored as <code>1</code> (int) and <code>1.0</code> (double) are not equal.</p>
+
+    <div class="example">
+      <p class="caption">$addToSet's strictness</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.insertOne({ _id: 1, tags: ["a"] });
+
+db.t.updateOne({ _id: 1 }, { $addToSet: { tags: "a" } });
+// tags unchanged: ["a"]
+
+db.t.updateOne({ _id: 1 }, { $addToSet: { tags: { $each: ["b", "c", "a"] } } });
+// tags now: ["a", "b", "c"]   — $each de-duplicates against the existing set</code></pre>
+    </div>
+
+    <p>For scalar tags it's exactly what you want. For object elements, normalize the field order before pushing.</p>
+  </section>
+
+  <section>
+    <h2>$set on nested paths</h2>
+
+    <p><code>$set</code> on a dotted path creates the intermediate objects if they don't exist.</p>
+
+    <div class="example">
+      <p class="caption">Path creation by side effect</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.insertOne({ _id: 1 });
+db.t.updateOne({ _id: 1 }, { $set: { "a.b.c": 7 } });
+// result: { _id: 1, a: { b: { c: 7 } } }</code></pre>
+    </div>
+
+    <p>This is convenient and occasionally dangerous: a typo in the path becomes a new field, not an error.</p>
+  </section>
+
+  <section>
+    <h2>Mixing operators on the same array</h2>
+
+    <p>You cannot apply two array operators that target the same path in one update:</p>
+
+    <div class="example">
+      <p class="caption">Two ops, same path — rejected</p>
+<pre class="language-javascript" data-lang="mongosh"><code class="language-javascript">db.t.updateOne(
+  { _id: 1 },
+  { $push: { tags: "x" }, $pull: { tags: "y" } }
+);
+// → "Updating the path 'tags' would create a conflict at 'tags'"</code></pre>
+    </div>
+
+    <p>Split into two updates, or use a single pipeline-update that produces the new array with <code>$concatArrays</code> / <code>$filter</code>.</p>
+  </section>
+
+  <div class="cheat-sheet">
+    <h3>Array updates, in one card</h3>
+    <dl>
+      <dt><code>arr.$</code></dt>          <dd>First matched element. Filter must reference the array path.</dd>
+      <dt><code>arr.$[]</code></dt>        <dd>Every element. No filter.</dd>
+      <dt><code>arr.$[id]</code> + <code>arrayFilters</code></dt><dd>Every element matching a named condition. The flexible form.</dd>
+      <dt><code>arr.N</code></dt>          <dd>The element at fixed index <em>N</em>.</dd>
+      <dt>Two element-conditions</dt>     <dd>Wrap the filter in <code>$elemMatch</code>. Otherwise they can match different elements.</dd>
+      <dt><code>$push</code></dt>          <dd>Append. <code>$each</code> / <code>$sort</code> / <code>$slice</code> for capped, sorted, bulk.</dd>
+      <dt><code>$pull</code></dt>          <dd>Remove every element matching a predicate.</dd>
+      <dt><code>$addToSet</code></dt>     <dd>Append unless BSON-equal element exists. Object equality is ordered and strict.</dd>
+      <dt><code>$pop</code></dt>           <dd><code>1</code> last, <code>-1</code> first.</dd>
+      <dt>Same path twice</dt>            <dd>Rejected. Split the update or use a pipeline-update.</dd>
+    </dl>
+  </div>
+
+  <section class="further">
+    <h4>Further reading</h4>
+    <ul>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/update-array/">Array update operators</a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/operator/update/positional-filtered/">Filtered positional <code>$[&lt;id&gt;]</code></a></li>
+      <li><a href="https://www.mongodb.com/docs/manual/reference/method/db.collection.updateOne/#std-label-arrayFilters"><code>arrayFilters</code></a></li>
+    </ul>
+  </section>
+
+  <nav class="chapter-nav">
+    <a class="prev" href="lookup-and-joins.html">
+      <span class="label">← Previous</span>
+      <span class="title">$lookup &amp; joining</span>
+    </a>
+    <a class="next" href="geo-and-text-search.html">
+      <span class="label">Next →</span>
+      <span class="title">Geospatial &amp; text search</span>
+    </a>
+  </nav>
+
+</main>
+
+<footer class="site-footer">
+  MongoDB Study <span class="ornament">·</span> a personal review <span class="ornament">·</span> built to be read
+</footer>
+
+<script src="assets/chapter-nav.js" defer></script>
+<script src="assets/prism.js"></script>
+<script src="assets/prism-bash.js"></script>
+</body>
+</html>
